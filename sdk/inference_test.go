@@ -1,0 +1,468 @@
+// Copyright (c) 2026 Alibaba Group and its affiliates
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sdk
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// TestBuildParametersIncludesChatTemplateKwargs verifies non-sensitive control parameters remain serialized.
+func TestBuildParametersIncludesChatTemplateKwargs(t *testing.T) {
+	sessionKey := []byte("0123456789abcdef0123456789abcdef")
+	reasoningEffort := "none"
+	req := &ChatCompletionRequest{
+		ThinkingTokenBudget: Int(20),
+		ReasoningEffort:     &reasoningEffort,
+		Logprobs:            Bool(true),
+		TopLogprobs:         Int(2),
+		ParallelToolCalls:   Bool(true),
+		ChatTemplateKwargs: map[string]interface{}{
+			"enable_thinking": false,
+		},
+	}
+
+	params, err := buildParameters(req, sessionKey)
+	require.NoError(t, err)
+
+	kwargs, ok := params["chat_template_kwargs"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, false, kwargs["enable_thinking"])
+	assert.Equal(t, float64(20), params["thinking_token_budget"])
+	assert.Equal(t, "none", params["reasoning_effort"])
+	assert.Equal(t, true, params["logprobs"])
+	assert.Equal(t, float64(2), params["top_logprobs"])
+	assert.Equal(t, true, params["parallel_tool_calls"])
+}
+
+// TestHandleStreamMessageStopsWhenConsumerContextIsCanceled verifies a blocked stream delivery does not retain the session key forever.
+func TestHandleStreamMessageStopsWhenConsumerContextIsCanceled(t *testing.T) {
+	sessionKey := []byte("0123456789abcdef0123456789abcdef")
+	encrypted, err := encryptContent("hello", sessionKey)
+	require.NoError(t, err)
+	output, err := json.Marshal(InferenceOutput{Choices: []InferenceChoice{{
+		Delta: &ResponseMessage{Content: encrypted},
+	}}})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, err = handleStreamMessage(
+		ctx,
+		&DashScopeMessage{Payload: DashScopePayload{Output: output}},
+		sessionKey,
+		&ChatCompletion{},
+		make(chan string),
+		make(chan ToolCallDelta),
+		nil,
+	)
+	assert.ErrorIs(t, err, context.Canceled)
+}
+
+func TestDecryptMatchedStopDecryptsStringsAndPreservesTokenIDs(t *testing.T) {
+	sessionKey := []byte("0123456789abcdef0123456789abcdef")
+	encrypted, err := encryptContent("private-stop", sessionKey)
+	require.NoError(t, err)
+	encryptedJSON, err := json.Marshal(encrypted)
+	require.NoError(t, err)
+
+	decrypted, err := decryptMatchedStop(encryptedJSON, sessionKey)
+	require.NoError(t, err)
+	assert.JSONEq(t, `"private-stop"`, string(decrypted))
+
+	tokenID, err := decryptMatchedStop(json.RawMessage(`109266`), sessionKey)
+	require.NoError(t, err)
+	assert.JSONEq(t, `109266`, string(tokenID))
+}
+
+// TestBuildParametersEncryptsResponseFormat verifies structured-output schemas are protected on the wire.
+func TestBuildParametersEncryptsResponseFormat(t *testing.T) {
+	sessionKey := []byte("0123456789abcdef0123456789abcdef")
+	responseFormat := json.RawMessage(`{"type":"json_schema","json_schema":{"name":"private_schema"}}`)
+	req := &ChatCompletionRequest{ResponseFormat: responseFormat}
+
+	params, err := buildParameters(req, sessionKey)
+	require.NoError(t, err)
+
+	encrypted, ok := params["response_format"].(string)
+	require.True(t, ok)
+	assert.NotContains(t, encrypted, "private_schema")
+	decrypted, err := decryptContent(encrypted, sessionKey)
+	require.NoError(t, err)
+	assert.JSONEq(t, string(responseFormat), decrypted)
+}
+
+// TestBuildParametersEncryptsToolsAndToolChoice verifies tool definitions and selection remain confidential.
+func TestBuildParametersEncryptsToolsAndToolChoice(t *testing.T) {
+	sessionKey := []byte("0123456789abcdef0123456789abcdef")
+	toolChoice := json.RawMessage(`{"type":"function","function":{"name":"get_weather"}}`)
+	req := &ChatCompletionRequest{
+		Tools: []Tool{{
+			Type: "function",
+			Function: FunctionSchema{
+				Name:        "get_weather",
+				Description: "private schema",
+				Parameters: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"city": map[string]interface{}{"type": "string"},
+					},
+				},
+			},
+		}},
+		ToolChoice: toolChoice,
+	}
+
+	params, err := buildParameters(req, sessionKey)
+	require.NoError(t, err)
+
+	encryptedTools, ok := params["tools"].(string)
+	require.True(t, ok)
+	assert.NotContains(t, encryptedTools, "private schema")
+	decryptedTools, err := decryptContent(encryptedTools, sessionKey)
+	require.NoError(t, err)
+	assert.Contains(t, decryptedTools, "private schema")
+
+	encryptedChoice, ok := params["tool_choice"].(string)
+	require.True(t, ok)
+	assert.NotContains(t, encryptedChoice, "get_weather")
+	decryptedChoice, err := decryptContent(encryptedChoice, sessionKey)
+	require.NoError(t, err)
+	assert.JSONEq(t, string(toolChoice), decryptedChoice)
+}
+
+func TestBuildParametersEncryptsStopFields(t *testing.T) {
+	sessionKey := []byte("0123456789abcdef0123456789abcdef")
+	req := &ChatCompletionRequest{
+		Stop:         []string{"private-stop"},
+		StopTokenIDs: []int{109266},
+	}
+
+	params, err := buildParameters(req, sessionKey)
+	require.NoError(t, err)
+
+	encryptedStop, ok := params["stop"].(string)
+	require.True(t, ok)
+	assert.NotContains(t, encryptedStop, "private-stop")
+	decryptedStop, err := decryptContent(encryptedStop, sessionKey)
+	require.NoError(t, err)
+	assert.JSONEq(t, `["private-stop"]`, decryptedStop)
+
+	encryptedStopTokenIDs, ok := params["stop_token_ids"].(string)
+	require.True(t, ok)
+	decryptedStopTokenIDs, err := decryptContent(encryptedStopTokenIDs, sessionKey)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[109266]`, decryptedStopTokenIDs)
+}
+
+func TestEncryptOutboundMessagesEncryptsToolCallNameAndArguments(t *testing.T) {
+	sessionKey := []byte("0123456789abcdef0123456789abcdef")
+	toolCallIndex := 2
+	messages := []Message{{
+		Role: "assistant",
+		ToolCalls: []ToolCall{{
+			Index: &toolCallIndex,
+			ID:    "call_1",
+			Type:  "function",
+			Function: FunctionCall{
+				Name:      "get_weather",
+				Arguments: `{"city":"hangzhou"}`,
+			},
+		}},
+	}}
+
+	encrypted, err := encryptOutboundMessages(context.Background(), messages, sessionKey)
+	require.NoError(t, err)
+	require.NotNil(t, encrypted[0].ToolCalls[0].Index)
+	assert.Equal(t, 2, *encrypted[0].ToolCalls[0].Index)
+	assert.Equal(t, "call_1", encrypted[0].ToolCalls[0].ID)
+	assert.NotContains(t, encrypted[0].ToolCalls[0].Function.Name, "get_weather")
+	assert.NotContains(t, encrypted[0].ToolCalls[0].Function.Arguments, "hangzhou")
+
+	decrypted, err := decryptToolCalls(encrypted[0].ToolCalls, sessionKey)
+	require.NoError(t, err)
+	require.NotNil(t, decrypted[0].Index)
+	assert.Equal(t, 2, *decrypted[0].Index)
+	assert.Equal(t, "get_weather", decrypted[0].Function.Name)
+	assert.JSONEq(t, `{"city":"hangzhou"}`, decrypted[0].Function.Arguments)
+}
+
+// TestEncryptOutboundMessagesEncryptsMultimodalContent verifies multimodal text and image data stay encrypted on the wire.
+func TestEncryptOutboundMessagesEncryptsMultimodalContent(t *testing.T) {
+	sessionKey := []byte("0123456789abcdef0123456789abcdef")
+	imageDataURL := "data:image/png;base64,iVBORw0KGgo="
+	messages := []Message{{
+		Role: "user",
+		ContentParts: []ContentPart{
+			{Type: "text", Text: "describe private image"},
+			{Type: "image_url", ImageURL: &ImageURL{URL: imageDataURL, Detail: "auto"}},
+		},
+	}}
+
+	encrypted, err := encryptOutboundMessages(context.Background(), messages, sessionKey)
+	require.NoError(t, err)
+	require.Len(t, encrypted, 1)
+	require.Len(t, encrypted[0].ContentParts, 2)
+
+	assert.Empty(t, encrypted[0].Content)
+	assert.NotContains(t, encrypted[0].ContentParts[0].Text, "describe private image")
+	assert.NotContains(t, encrypted[0].ContentParts[1].ImageURL.URL, "data:image/png")
+
+	decryptedText, err := decryptContent(encrypted[0].ContentParts[0].Text, sessionKey)
+	require.NoError(t, err)
+	assert.Equal(t, "describe private image", decryptedText)
+
+	decryptedImage, err := decryptContent(encrypted[0].ContentParts[1].ImageURL.URL, sessionKey)
+	require.NoError(t, err)
+	assert.Equal(t, imageDataURL, decryptedImage)
+	assert.Equal(t, "auto", encrypted[0].ContentParts[1].ImageURL.Detail)
+}
+
+func TestInferenceOutputPreservesStreamToolCallIndex(t *testing.T) {
+	var output InferenceOutput
+	err := json.Unmarshal([]byte(`{
+		"choices": [{
+			"index": 0,
+			"delta": {
+				"tool_calls": [{
+					"index": 3,
+					"id": "call_3",
+					"type": "function",
+					"function": {"name": "cipher-name", "arguments": "cipher-args"}
+				}]
+			}
+		}]
+	}`), &output)
+	require.NoError(t, err)
+	require.Len(t, output.Choices, 1)
+	require.Len(t, output.Choices[0].Delta.ToolCalls, 1)
+	require.NotNil(t, output.Choices[0].Delta.ToolCalls[0].Index)
+	assert.Equal(t, 3, *output.Choices[0].Delta.ToolCalls[0].Index)
+}
+
+func TestExtractResponseContentIncludesReasoningAliases(t *testing.T) {
+	output := InferenceOutput{
+		Choices: []InferenceChoice{
+			{
+				Message: &ResponseMessage{
+					Role:             "assistant",
+					Content:          "cipher-content",
+					ReasoningContent: "cipher-reasoning-content",
+					Reasoning:        "cipher-reasoning",
+				},
+			},
+		},
+	}
+	outputJSON, err := json.Marshal(output)
+	if err != nil {
+		t.Fatalf("marshal output: %v", err)
+	}
+
+	resp := &DashScopeMessage{
+		Payload: DashScopePayload{
+			Output: outputJSON,
+			Usage:  json.RawMessage(`{"input_tokens":1,"output_tokens":2,"total_tokens":3,"output_tokens_details":{"reasoning_tokens":1,"text_tokens":1}}`),
+		},
+	}
+
+	parsedOutput, usage, err := parseInferenceResponse(resp)
+	if err != nil {
+		t.Fatalf("extract response message: %v", err)
+	}
+	if len(parsedOutput.Choices) != 1 {
+		t.Fatalf("choices mismatch: %#v", parsedOutput.Choices)
+	}
+	first := parsedOutput.Choices[0]
+	if first.Message.Content != "cipher-content" {
+		t.Fatalf("content mismatch: %q", first.Message.Content)
+	}
+	if first.Message.ReasoningContent != "cipher-reasoning-content" {
+		t.Fatalf("reasoning_content mismatch: %q", first.Message.ReasoningContent)
+	}
+	if first.Message.Reasoning != "cipher-reasoning" {
+		t.Fatalf("reasoning mismatch: %q", first.Message.Reasoning)
+	}
+	if len(first.Logprobs) != 0 {
+		t.Fatalf("logprobs mismatch: %s", string(first.Logprobs))
+	}
+	if usage.PromptTokens != 1 || usage.CompletionTokens != 2 || usage.TotalTokens != 3 {
+		t.Fatalf("usage mismatch: %#v", usage)
+	}
+	if usage.CompletionTokensDetails["reasoning_tokens"] != float64(1) {
+		t.Fatalf("completion_tokens_details mismatch: %#v", usage.CompletionTokensDetails)
+	}
+	if usage.ReasoningTokens == nil || *usage.ReasoningTokens != 1 {
+		t.Fatalf("reasoning_tokens normalization mismatch: %#v", usage.ReasoningTokens)
+	}
+}
+
+func TestDecryptLogprobs(t *testing.T) {
+	sessionKey := []byte("0123456789abcdef0123456789abcdef")
+	rawLogprobs := `{"content":[{"token":"hello","logprob":-0.1}]}`
+	encrypted, err := encryptContent(rawLogprobs, sessionKey)
+	if err != nil {
+		t.Fatalf("encrypt logprobs: %v", err)
+	}
+
+	decrypted, err := decryptLogprobs(json.RawMessage(`"`+encrypted+`"`), sessionKey)
+	if err != nil {
+		t.Fatalf("decrypt logprobs: %v", err)
+	}
+	if string(decrypted) != rawLogprobs {
+		t.Fatalf("logprobs mismatch: %s", string(decrypted))
+	}
+
+	decryptedNull, err := decryptLogprobs(json.RawMessage(`null`), sessionKey)
+	if err != nil {
+		t.Fatalf("decrypt null logprobs: %v", err)
+	}
+	if string(decryptedNull) != "null" {
+		t.Fatalf("null logprobs mismatch: %s", string(decryptedNull))
+	}
+}
+
+func TestResponseErrorReadsEncryptedStatusMessage(t *testing.T) {
+	sessionKey := make([]byte, 32)
+	encrypted, err := encryptContent("top_k must be 0 (disable), or at least 1, got -2.", sessionKey)
+	require.NoError(t, err)
+
+	resp := &DashScopeMessage{
+		Header: DashScopeHeader{
+			ErrorMessage: encryptedBackendErrorStatusPrefix + encrypted,
+		},
+	}
+
+	got := responseError(resp, sessionKey)
+	var apiErr *APIError
+	require.ErrorAs(t, got, &apiErr)
+	assert.Equal(t, 0, apiErr.StatusCode)
+	assert.Equal(t, "top_k must be 0 (disable), or at least 1, got -2.", apiErr.Message)
+}
+
+func TestResponseErrorEncryptedStatusDecryptFailureReturnsDecryptError(t *testing.T) {
+	resp := &DashScopeMessage{
+		Header: DashScopeHeader{
+			StatusCode:    400,
+			StatusMessage: encryptedBackendErrorStatusPrefix + "not-valid-ciphertext",
+		},
+	}
+
+	got := responseError(resp, make([]byte, 32))
+	require.Error(t, got)
+	assert.Contains(t, got.Error(), "failed to decrypt error message")
+}
+
+func TestResponseErrorFallsBackToHeaderMessage(t *testing.T) {
+	resp := &DashScopeMessage{
+		Header: DashScopeHeader{
+			StatusCode:    500,
+			StatusMessage: "An internal error has occured",
+		},
+	}
+	got := responseError(resp, nil)
+	var apiErr *APIError
+	require.ErrorAs(t, got, &apiErr)
+	assert.Equal(t, 500, apiErr.StatusCode)
+	assert.Equal(t, "An internal error has occured", apiErr.Message)
+}
+
+func TestWebSocketResponseErrorMapsGatewayErrorCodeWhenStatusCodeMissing(t *testing.T) {
+	tests := []struct {
+		name       string
+		code       string
+		statusCode int
+	}{
+		{name: "invalid parameter", code: "InvalidParameter", statusCode: http.StatusBadRequest},
+		{name: "unprocessable entity", code: "UnprocessableEntity", statusCode: http.StatusUnprocessableEntity},
+		{name: "session key unavailable", code: "SessionKeyUnavailable", statusCode: http.StatusUnprocessableEntity},
+		{name: "session key limit exceeded", code: "SessionKeyLimitExceeded", statusCode: http.StatusTooManyRequests},
+		{name: "internal error", code: "InternalError", statusCode: http.StatusInternalServerError},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := webSocketResponseError(&DashScopeMessage{Header: DashScopeHeader{
+				Event:        "task-failed",
+				ErrorCode:    tt.code,
+				ErrorMessage: "request failed",
+			}}, nil)
+
+			var apiErr *APIError
+			require.ErrorAs(t, got, &apiErr)
+			assert.Equal(t, tt.statusCode, apiErr.StatusCode)
+			assert.Equal(t, tt.code, apiErr.Code)
+		})
+	}
+}
+
+// TestResponseErrorDoesNotInferTransportStatusCode verifies shared envelope parsing does not invent transport metadata.
+func TestResponseErrorDoesNotInferTransportStatusCode(t *testing.T) {
+	got := responseError(&DashScopeMessage{Header: DashScopeHeader{
+		Event:        "task-failed",
+		ErrorCode:    "InvalidParameter",
+		ErrorMessage: "request failed",
+	}}, nil)
+
+	var apiErr *APIError
+	require.ErrorAs(t, got, &apiErr)
+	assert.Equal(t, 0, apiErr.StatusCode)
+	assert.Equal(t, "InvalidParameter", apiErr.Code)
+}
+
+func TestResponseErrorWithoutStatusOrCodeLeavesStatusCodeUnset(t *testing.T) {
+	resp := &DashScopeMessage{
+		Header: DashScopeHeader{
+			ErrorMessage: "Required parameter(s) missing or invalid, please check the request parameters.",
+		},
+	}
+	got := responseError(resp, nil)
+	var apiErr *APIError
+	require.ErrorAs(t, got, &apiErr)
+	assert.Equal(t, 0, apiErr.StatusCode)
+	assert.Equal(t, "Required parameter(s) missing or invalid, please check the request parameters.", apiErr.Message)
+}
+
+func TestIsErrorResponseDetectsStatusCode(t *testing.T) {
+	assert.True(t, isErrorResponse(&DashScopeMessage{Header: DashScopeHeader{StatusCode: 400}}))
+	assert.True(t, isErrorResponse(&DashScopeMessage{Header: DashScopeHeader{Event: "task-failed"}}))
+	assert.True(t, isErrorResponse(&DashScopeMessage{Header: DashScopeHeader{StatusName: "InvalidParameter"}}))
+	assert.False(t, isErrorResponse(&DashScopeMessage{Header: DashScopeHeader{StatusCode: 200, StatusName: "Success"}}))
+	assert.False(t, isErrorResponse(&DashScopeMessage{}))
+}
+
+func TestIsLegacyUnsupportedFinishTaskError(t *testing.T) {
+	assert.True(t, isLegacyUnsupportedFinishTaskError(&APIError{
+		StatusCode: 400,
+		Message:    "Required parameter(s) missing or invalid, please check the request parameters.",
+	}))
+	assert.False(t, isLegacyUnsupportedFinishTaskError(&APIError{
+		StatusCode: 400,
+		Message:    "unknown action type",
+	}))
+	assert.False(t, isLegacyUnsupportedFinishTaskError(&APIError{
+		StatusCode: 400,
+		Message:    "InvalidParameter",
+	}))
+	assert.False(t, isLegacyUnsupportedFinishTaskError(&APIError{
+		StatusCode: 500,
+		Message:    "internal error",
+	}))
+	assert.False(t, isLegacyUnsupportedFinishTaskError(assert.AnError))
+}

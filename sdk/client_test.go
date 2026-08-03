@@ -1,0 +1,1587 @@
+// Copyright (c) 2026 Alibaba Group and its affiliates
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sdk
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/dashscope/dashscope-confidential-maas/pkg/attestation"
+	"github.com/dashscope/dashscope-confidential-maas/pkg/utils"
+
+	"github.com/gorilla/websocket"
+	"github.com/patrickmn/go-cache"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestChatRejectsNilRequest(t *testing.T) {
+	client := &Client{}
+
+	_, err := client.Chat(context.Background(), nil)
+
+	require.Error(t, err)
+	assert.IsType(t, &ValidationError{}, err)
+	assert.Equal(t, "request is required", err.Error())
+}
+
+// TestPubKeyCacheExpiry verifies cached public keys expire after their configured TTL.
+func TestPubKeyCacheExpiry(t *testing.T) {
+	client := &Client{
+		pubKeyCache: cache.New(100*time.Millisecond, 50*time.Millisecond),
+	}
+
+	pubKey := "test-pubkey"
+	result := &AttestationResult{
+		VerifiedAt: time.Now(),
+	}
+
+	// Add to cache
+	client.addPubKeyCache(pubKey, result)
+
+	// Should find it immediately
+	cached := client.findPubKeyCache(pubKey)
+	require.NotNil(t, cached)
+
+	// Wait for expiry + cleanup interval
+	time.Sleep(200 * time.Millisecond)
+
+	// Should not find it after expiry
+	cached = client.findPubKeyCache(pubKey)
+	assert.Nil(t, cached)
+
+	// Cache should be empty after cleanup
+	assert.Equal(t, 0, client.pubKeyCache.ItemCount())
+}
+
+// TestPubKeyCacheNoDuplicate verifies adding the same public key updates one cache entry.
+func TestPubKeyCacheNoDuplicate(t *testing.T) {
+	client := &Client{
+		pubKeyCache: cache.New(1*time.Hour, 2*time.Hour),
+	}
+
+	pubKey := "test-pubkey"
+	result := &AttestationResult{
+		VerifiedAt: time.Now(),
+	}
+
+	// Add same key twice
+	client.addPubKeyCache(pubKey, result)
+	client.addPubKeyCache(pubKey, result)
+
+	// Should only have one entry (go-cache overwrites on duplicate Set)
+	assert.Equal(t, 1, client.pubKeyCache.ItemCount())
+}
+
+// TestPubKeyCacheMultipleKeys verifies distinct server public keys are cached independently.
+func TestPubKeyCacheMultipleKeys(t *testing.T) {
+	client := &Client{
+		pubKeyCache: cache.New(1*time.Hour, 2*time.Hour),
+	}
+
+	// Add multiple keys (simulating load balancer with multiple backends)
+	for i := 0; i < 5; i++ {
+		pubKey := string(rune('A' + i)) // "A", "B", "C", "D", "E"
+		result := &AttestationResult{
+			VerifiedAt: time.Now(),
+		}
+		client.addPubKeyCache(pubKey, result)
+	}
+
+	// Should have 5 entries
+	assert.Equal(t, 5, client.pubKeyCache.ItemCount())
+
+	// Should find each key
+	for i := 0; i < 5; i++ {
+		pubKey := string(rune('A' + i))
+		cached := client.findPubKeyCache(pubKey)
+		assert.NotNil(t, cached)
+	}
+}
+
+// TestEstablishHTTPSessionGeneratesSessionID verifies HTTP session ids are independent from request ids.
+func TestEstablishHTTPSessionGeneratesSessionID(t *testing.T) {
+	serverSigningKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	serverPubKeyPEM, err := utils.ConvertECDSAPubKeyToPEM(&serverSigningKey.PublicKey)
+	require.NoError(t, err)
+
+	var gotSessionID string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSessionID = r.Header.Get(dashScopeSessionIDHeader)
+
+		var req dashScopeGatewayHTTPRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		clientPubKeyPEM, _ := req.Input["client_public_key"].(string)
+		require.NotEmpty(t, clientPubKeyPEM)
+
+		ephemeralKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		ephemeralPEM, err := utils.ConvertECDSAPubKeyToPEM(&ephemeralKey.PublicKey)
+		require.NoError(t, err)
+		signature, err := utils.SignECDSAPublicKey(&ephemeralKey.PublicKey, serverSigningKey)
+		require.NoError(t, err)
+
+		output, err := json.Marshal(KeyNegotiationOutput{
+			ProtocolVersion: 1,
+			SessionKeyID:    "key-001",
+			AttestationBundle: attestation.AttestationBundle{
+				ServerPublicKey:   serverPubKeyPEM,
+				EphemeralKeyShare: ephemeralPEM,
+				Signature:         base64.StdEncoding.EncodeToString(signature),
+			},
+		})
+		require.NoError(t, err)
+
+		w.Header().Set("Content-Type", "application/json")
+		require.NoError(t, json.NewEncoder(w).Encode(dashScopeGatewayHTTPResponse{
+			Output: output,
+			Usage:  json.RawMessage(`{}`),
+		}))
+	}))
+	defer server.Close()
+
+	client, err := NewClient(&Options{
+		Endpoint: server.URL + "/api/v1/services",
+		APIKey:   "test-api-key",
+		Model:    "test-model",
+	})
+	require.NoError(t, err)
+	client.addPubKeyCache(serverPubKeyPEM, &AttestationResult{VerifiedAt: time.Now()})
+	transport, ok := client.transport.(*httpTransport)
+	require.True(t, ok)
+
+	session, err := transport.sessionForRequest(context.Background(), nil, false)
+	require.NoError(t, err)
+	defer session.Close()
+	defer client.Close()
+
+	require.NotEmpty(t, gotSessionID)
+	assert.Equal(t, gotSessionID, transport.current.sessionID)
+	assert.Equal(t, "key-001", transport.current.sessionKeyID)
+}
+
+type httpRecoveryTestServer struct {
+	t                *testing.T
+	serverSigningKey *ecdsa.PrivateKey
+	serverPubKeyPEM  string
+
+	mu              sync.Mutex
+	sessionKeys     map[string][]byte
+	keyNegotiations int
+	inferences      int
+	sessionIDs      []string
+	plaintexts      []string
+	ciphertexts     []string
+}
+
+func newHTTPRecoveryTestServer(t *testing.T) *httpRecoveryTestServer {
+	t.Helper()
+
+	serverSigningKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	serverPubKeyPEM, err := utils.ConvertECDSAPubKeyToPEM(&serverSigningKey.PublicKey)
+	require.NoError(t, err)
+
+	return &httpRecoveryTestServer{
+		t:                t,
+		serverSigningKey: serverSigningKey,
+		serverPubKeyPEM:  serverPubKeyPEM,
+		sessionKeys:      make(map[string][]byte),
+	}
+}
+
+func (s *httpRecoveryTestServer) handleKeyNegotiation(w http.ResponseWriter, r *http.Request, req dashScopeGatewayHTTPRequest) {
+	s.t.Helper()
+
+	sessionID := r.Header.Get(dashScopeSessionIDHeader)
+	require.NotEmpty(s.t, sessionID)
+
+	clientPubKeyPEM, _ := req.Input["client_public_key"].(string)
+	require.NotEmpty(s.t, clientPubKeyPEM)
+	clientPubKey, err := utils.ParseECDSAPubKeyFromPEM(clientPubKeyPEM)
+	require.NoError(s.t, err)
+	clientPubKeyRaw, err := utils.MarshalECDHPublicKey(clientPubKey)
+	require.NoError(s.t, err)
+
+	ephemeralKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(s.t, err)
+	ephemeralPubKeyRaw, err := utils.MarshalECDHPublicKey(&ephemeralKey.PublicKey)
+	require.NoError(s.t, err)
+	sharedSecret, err := utils.ComputeECDHSharedSecret(ephemeralKey, clientPubKeyRaw)
+	require.NoError(s.t, err)
+	sessionKey, err := utils.DeriveSessionKey(sharedSecret, clientPubKeyRaw, ephemeralPubKeyRaw)
+	clear(sharedSecret)
+	require.NoError(s.t, err)
+
+	ephemeralPEM, err := utils.ConvertECDSAPubKeyToPEM(&ephemeralKey.PublicKey)
+	require.NoError(s.t, err)
+	signature, err := utils.SignECDSAPublicKey(&ephemeralKey.PublicKey, s.serverSigningKey)
+	require.NoError(s.t, err)
+
+	s.mu.Lock()
+	s.keyNegotiations++
+	sessionKeyID := "key-" + strconv.Itoa(s.keyNegotiations)
+	s.sessionIDs = append(s.sessionIDs, sessionID)
+	s.sessionKeys[sessionID] = sessionKey
+	s.mu.Unlock()
+
+	output, err := json.Marshal(KeyNegotiationOutput{
+		ProtocolVersion: 1,
+		SessionKeyID:    sessionKeyID,
+		AttestationBundle: attestation.AttestationBundle{
+			ServerPublicKey:   s.serverPubKeyPEM,
+			EphemeralKeyShare: ephemeralPEM,
+			Signature:         base64.StdEncoding.EncodeToString(signature),
+		},
+	})
+	require.NoError(s.t, err)
+
+	w.Header().Set("Content-Type", "application/json")
+	require.NoError(s.t, json.NewEncoder(w).Encode(dashScopeGatewayHTTPResponse{
+		Output: output,
+		Usage:  json.RawMessage(`{}`),
+	}))
+}
+
+func (s *httpRecoveryTestServer) recordInferenceRequest(r *http.Request, req dashScopeGatewayHTTPRequest) []byte {
+	s.t.Helper()
+
+	sessionID := r.Header.Get(dashScopeSessionIDHeader)
+	s.mu.Lock()
+	sessionKey := append([]byte(nil), s.sessionKeys[sessionID]...)
+	s.mu.Unlock()
+	require.NotEmpty(s.t, sessionKey)
+
+	rawMessages, err := json.Marshal(req.Input["messages"])
+	require.NoError(s.t, err)
+	var messages []Message
+	require.NoError(s.t, json.Unmarshal(rawMessages, &messages))
+	require.NotEmpty(s.t, messages)
+
+	plaintext, err := decryptContent(messages[0].Content, sessionKey)
+	require.NoError(s.t, err)
+
+	s.mu.Lock()
+	s.inferences++
+	s.plaintexts = append(s.plaintexts, plaintext)
+	s.ciphertexts = append(s.ciphertexts, messages[0].Content)
+	s.mu.Unlock()
+
+	return sessionKey
+}
+
+func (s *httpRecoveryTestServer) writeNonStreamInference(w http.ResponseWriter, sessionKey []byte, content string) {
+	s.t.Helper()
+
+	encryptedContent, err := encryptContent(content, sessionKey)
+	require.NoError(s.t, err)
+	output, err := json.Marshal(InferenceOutput{
+		ProtocolVersion: 1,
+		Choices: []InferenceChoice{{
+			Index:        0,
+			FinishReason: "stop",
+			Message: &ResponseMessage{
+				Role:    "assistant",
+				Content: encryptedContent,
+			},
+		}},
+	})
+	require.NoError(s.t, err)
+
+	w.Header().Set("Content-Type", "application/json")
+	require.NoError(s.t, json.NewEncoder(w).Encode(dashScopeGatewayHTTPResponse{
+		Output: output,
+		Usage:  json.RawMessage(`{"input_tokens":1,"output_tokens":2,"total_tokens":3}`),
+	}))
+}
+
+func (s *httpRecoveryTestServer) writeStreamInference(w http.ResponseWriter, sessionKey []byte, content string) {
+	s.t.Helper()
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	encryptedContent, err := encryptContent(content, sessionKey)
+	require.NoError(s.t, err)
+	deltaOutput, err := json.Marshal(InferenceOutput{
+		ProtocolVersion: 1,
+		Choices: []InferenceChoice{{
+			Index: 0,
+			Delta: &ResponseMessage{Content: encryptedContent},
+		}},
+	})
+	require.NoError(s.t, err)
+	finishOutput, err := json.Marshal(InferenceOutput{
+		ProtocolVersion: 1,
+		Choices: []InferenceChoice{{
+			Index:        0,
+			FinishReason: "stop",
+		}},
+	})
+	require.NoError(s.t, err)
+
+	_, err = fmt.Fprintf(w, "data: %s\n\n", mustMarshalString(s.t, dashScopeGatewayHTTPResponse{Output: deltaOutput}))
+	require.NoError(s.t, err)
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	_, err = fmt.Fprintf(w, "data: %s\n\n", mustMarshalString(s.t, dashScopeGatewayHTTPResponse{
+		Output: finishOutput,
+		Usage:  json.RawMessage(`{"input_tokens":1,"output_tokens":2,"total_tokens":3}`),
+	}))
+	require.NoError(s.t, err)
+}
+
+func writeSessionUnavailable(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusUnprocessableEntity)
+	_ = json.NewEncoder(w).Encode(dashScopeGatewayHTTPErrorResponse{
+		Code:    sessionKeyUnavailableCode,
+		Message: "Session key unavailable. Please retry key negotiation.",
+	})
+}
+
+func mustMarshalString(t *testing.T, v any) string {
+	t.Helper()
+	data, err := json.Marshal(v)
+	require.NoError(t, err)
+	return string(data)
+}
+
+func readSingleTransparencyReport(t *testing.T, dir string) TransparencyAuditRecord {
+	t.Helper()
+	path := filepath.Join(dir, fmt.Sprintf("reports-%s-%d.jsonl", time.Now().Format("2006-01-02"), os.Getpid()))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	require.Len(t, lines, 1)
+	var record TransparencyAuditRecord
+	require.NoError(t, json.Unmarshal([]byte(lines[0]), &record))
+	return record
+}
+
+// TestHTTPNonStreamFailureWritesTransparencyReport verifies gateway failures retain request and attestation metadata.
+func TestHTTPNonStreamFailureWritesTransparencyReport(t *testing.T) {
+	state := newHTTPRecoveryTestServer(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req dashScopeGatewayHTTPRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		switch action, _ := req.Input["action"].(string); action {
+		case "key_negotiation":
+			state.handleKeyNegotiation(w, r, req)
+		case "inference":
+			state.recordInferenceRequest(r, req)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Request-Id", "http-sync-failed")
+			w.WriteHeader(http.StatusBadRequest)
+			require.NoError(t, json.NewEncoder(w).Encode(dashScopeGatewayHTTPErrorResponse{
+				Code:      "InvalidParameter",
+				Message:   "invalid max_tokens",
+				RequestID: "http-sync-failed",
+			}))
+		default:
+			require.FailNow(t, "unexpected action", action)
+		}
+	}))
+	defer server.Close()
+
+	reportDir := t.TempDir()
+	client, err := NewClient(&Options{
+		Endpoint:              server.URL + "/api/v1/services",
+		APIKey:                "test-api-key",
+		Model:                 "test-model",
+		TransparencyReportDir: reportDir,
+	})
+	require.NoError(t, err)
+	client.addPubKeyCache(state.serverPubKeyPEM, &AttestationResult{VerifiedAt: time.Now()})
+
+	completion, err := client.Chat(context.Background(), &ChatCompletionRequest{
+		Messages: []Message{{Role: "user", Content: "sync failure prompt"}},
+	})
+	require.Error(t, err)
+	assert.Nil(t, completion)
+	require.NoError(t, client.Close())
+
+	record := readSingleTransparencyReport(t, reportDir)
+	assert.Equal(t, "http-sync-failed", record.RequestID)
+	assert.Equal(t, "failed", record.Status)
+	assert.Contains(t, record.Error, "invalid max_tokens")
+	require.Len(t, record.Prompt, 1)
+	assert.Equal(t, "sync failure prompt", record.Prompt[0].Content)
+	assert.NotEmpty(t, record.AttestationMaterialID)
+}
+
+// TestHTTPStreamFailureWritesTransparencyReport verifies final SSE errors are persisted after the stream ends.
+func TestHTTPStreamFailureWritesTransparencyReport(t *testing.T) {
+	state := newHTTPRecoveryTestServer(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req dashScopeGatewayHTTPRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		switch action, _ := req.Input["action"].(string); action {
+		case "key_negotiation":
+			state.handleKeyNegotiation(w, r, req)
+		case "inference":
+			state.recordInferenceRequest(r, req)
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.Header().Set("X-Request-Id", "http-stream-failed")
+			w.WriteHeader(http.StatusBadRequest)
+			data := mustMarshalString(t, dashScopeGatewayHTTPErrorResponse{
+				Code:      "InvalidParameter",
+				Message:   "stream failed",
+				RequestID: "http-stream-failed",
+			})
+			_, err := fmt.Fprintf(w, "event:error\n:HTTP_STATUS/400\ndata:%s\n\n", data)
+			require.NoError(t, err)
+		default:
+			require.FailNow(t, "unexpected action", action)
+		}
+	}))
+	defer server.Close()
+
+	reportDir := t.TempDir()
+	client, err := NewClient(&Options{
+		Endpoint:              server.URL + "/api/v1/services",
+		APIKey:                "test-api-key",
+		Model:                 "test-model",
+		TransparencyReportDir: reportDir,
+	})
+	require.NoError(t, err)
+	client.addPubKeyCache(state.serverPubKeyPEM, &AttestationResult{VerifiedAt: time.Now()})
+
+	completion, err := client.Chat(context.Background(), &ChatCompletionRequest{
+		Messages: []Message{{Role: "user", Content: "stream failure prompt"}},
+		Stream:   true,
+	})
+	require.NoError(t, err)
+	for range completion.Chunks {
+	}
+	for range completion.ToolCallChunks {
+	}
+	<-completion.streamDone
+	require.Error(t, completion.Error)
+	require.NoError(t, client.Close())
+
+	record := readSingleTransparencyReport(t, reportDir)
+	assert.Equal(t, "http-stream-failed", record.RequestID)
+	assert.Equal(t, "failed", record.Status)
+	assert.Contains(t, record.Error, "stream failed")
+	require.Len(t, record.Prompt, 1)
+	assert.Equal(t, "stream failure prompt", record.Prompt[0].Content)
+	assert.NotEmpty(t, record.AttestationMaterialID)
+}
+
+// TestHTTPChatRecoversSessionUnavailable verifies non-streaming HTTP inference renegotiates and re-encrypts before replay.
+func TestHTTPChatRecoversSessionUnavailable(t *testing.T) {
+	state := newHTTPRecoveryTestServer(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req dashScopeGatewayHTTPRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		action, _ := req.Input["action"].(string)
+		switch action {
+		case "key_negotiation":
+			state.handleKeyNegotiation(w, r, req)
+		case "inference":
+			sessionKey := state.recordInferenceRequest(r, req)
+			state.mu.Lock()
+			inferenceCount := state.inferences
+			state.mu.Unlock()
+			if inferenceCount == 1 {
+				writeSessionUnavailable(w)
+				return
+			}
+			state.writeNonStreamInference(w, sessionKey, "answer")
+		default:
+			require.FailNow(t, "unexpected action", action)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewClient(&Options{
+		Endpoint:                  server.URL + "/api/v1/services",
+		APIKey:                    "test-api-key",
+		Model:                     "test-model",
+		DisableTransparencyReport: true,
+	})
+	require.NoError(t, err)
+	client.addPubKeyCache(state.serverPubKeyPEM, &AttestationResult{VerifiedAt: time.Now()})
+
+	completion, err := client.Chat(context.Background(), &ChatCompletionRequest{
+		RequestID: "caller-request-id",
+		Messages:  []Message{{Role: "user", Content: "hello"}},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, completion)
+	assert.Equal(t, "answer", completion.Content)
+	assert.Equal(t, 3, completion.Usage.TotalTokens)
+	assert.Empty(t, completion.TaskID)
+
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	assert.Equal(t, 2, state.keyNegotiations)
+	assert.Equal(t, 2, state.inferences)
+	require.Len(t, state.sessionIDs, 2)
+	assert.Equal(t, state.sessionIDs[0], state.sessionIDs[1])
+	assert.Equal(t, []string{"hello", "hello"}, state.plaintexts)
+	require.Len(t, state.ciphertexts, 2)
+	assert.NotEqual(t, state.ciphertexts[0], state.ciphertexts[1])
+}
+
+// TestHTTPChatStreamRecoversBeforeFirstChunk verifies HTTP streaming recovery happens only before output delivery.
+func TestHTTPChatStreamRecoversBeforeFirstChunk(t *testing.T) {
+	state := newHTTPRecoveryTestServer(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req dashScopeGatewayHTTPRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		action, _ := req.Input["action"].(string)
+		switch action {
+		case "key_negotiation":
+			state.handleKeyNegotiation(w, r, req)
+		case "inference":
+			sessionKey := state.recordInferenceRequest(r, req)
+			state.mu.Lock()
+			inferenceCount := state.inferences
+			state.mu.Unlock()
+			if inferenceCount == 1 {
+				writeSessionUnavailable(w)
+				return
+			}
+			state.writeStreamInference(w, sessionKey, "stream-answer")
+		default:
+			require.FailNow(t, "unexpected action", action)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewClient(&Options{
+		Endpoint:                  server.URL + "/api/v1/services",
+		APIKey:                    "test-api-key",
+		Model:                     "test-model",
+		DisableTransparencyReport: true,
+	})
+	require.NoError(t, err)
+	client.addPubKeyCache(state.serverPubKeyPEM, &AttestationResult{VerifiedAt: time.Now()})
+
+	completion, err := client.Chat(context.Background(), &ChatCompletionRequest{
+		RequestID: "caller-stream-request-id",
+		Messages:  []Message{{Role: "user", Content: "hello"}},
+		Stream:    true,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, completion)
+	assert.Empty(t, completion.TaskID)
+
+	var chunks []string
+	for chunk := range completion.Chunks {
+		chunks = append(chunks, chunk)
+	}
+	for range completion.ToolCallChunks {
+	}
+
+	require.NoError(t, completion.Error)
+	assert.Equal(t, []string{"stream-answer"}, chunks)
+	assert.Equal(t, 3, completion.Usage.TotalTokens)
+
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	assert.Equal(t, 2, state.keyNegotiations)
+	assert.Equal(t, 2, state.inferences)
+	require.Len(t, state.sessionIDs, 2)
+	assert.Equal(t, state.sessionIDs[0], state.sessionIDs[1])
+	assert.Equal(t, []string{"hello", "hello"}, state.plaintexts)
+}
+
+// TestHTTPStreamRecoveryUsesRequestSnapshotAndFinalReportMetadata verifies asynchronous recovery is independent from caller mutation and reports the successful attempt.
+func TestHTTPStreamRecoveryUsesRequestSnapshotAndFinalReportMetadata(t *testing.T) {
+	state := newHTTPRecoveryTestServer(t)
+	firstStreamStarted := make(chan struct{})
+	releaseFirstStream := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFirst := func() { releaseOnce.Do(func() { close(releaseFirstStream) }) }
+	defer releaseFirst()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req dashScopeGatewayHTTPRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		switch action, _ := req.Input["action"].(string); action {
+		case "key_negotiation":
+			state.handleKeyNegotiation(w, r, req)
+		case "inference":
+			sessionKey := state.recordInferenceRequest(r, req)
+			state.mu.Lock()
+			inferenceCount := state.inferences
+			state.mu.Unlock()
+			if inferenceCount == 1 {
+				w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+				w.Header().Set("X-Request-Id", "request-before-recovery")
+				w.WriteHeader(http.StatusOK)
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				close(firstStreamStarted)
+				<-releaseFirstStream
+				errorData := mustMarshalString(t, dashScopeGatewayHTTPErrorResponse{
+					Code:      sessionKeyUnavailableCode,
+					Message:   "Session key unavailable. Please retry key negotiation.",
+					RequestID: "request-before-recovery",
+				})
+				_, err := fmt.Fprintf(w, "event:error\n:HTTP_STATUS/422\ndata:%s\n\n", errorData)
+				require.NoError(t, err)
+				return
+			}
+			w.Header().Set("X-Request-Id", "request-after-recovery")
+			state.writeStreamInference(w, sessionKey, "stream-answer")
+		default:
+			require.FailNow(t, "unexpected action", action)
+		}
+	}))
+	defer server.Close()
+
+	reportDir := t.TempDir()
+	client, err := NewClient(&Options{
+		Endpoint:              server.URL + "/api/v1/services",
+		APIKey:                "test-api-key",
+		Model:                 "test-model",
+		TransparencyReportDir: reportDir,
+	})
+	require.NoError(t, err)
+	defer client.Close()
+	client.addPubKeyCache(state.serverPubKeyPEM, &AttestationResult{VerifiedAt: time.Now()})
+
+	req := &ChatCompletionRequest{
+		Messages: []Message{{Role: "user", Content: "original prompt"}},
+		Stream:   true,
+	}
+	completion, err := client.Chat(context.Background(), req)
+	require.NoError(t, err)
+	select {
+	case <-firstStreamStarted:
+	case <-time.After(time.Second):
+		require.FailNow(t, "first HTTP stream did not start")
+	}
+
+	req.Messages[0].Content = "mutated after Chat returned"
+	releaseFirst()
+
+	var chunks []string
+	for chunk := range completion.Chunks {
+		chunks = append(chunks, chunk)
+	}
+	for range completion.ToolCallChunks {
+	}
+	require.NoError(t, completion.Error)
+	assert.Equal(t, []string{"stream-answer"}, chunks)
+	assert.Equal(t, "request-after-recovery", completion.RequestID)
+	require.NoError(t, client.Close())
+
+	reportPath := filepath.Join(reportDir, fmt.Sprintf("reports-%s-%d.jsonl", time.Now().Format("2006-01-02"), os.Getpid()))
+	reportData, err := os.ReadFile(reportPath)
+	require.NoError(t, err)
+	var report TransparencyAuditRecord
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(string(reportData))), &report))
+	assert.Equal(t, "request-after-recovery", report.RequestID)
+	assert.Equal(t, "success", report.Status)
+	assert.Empty(t, report.Error)
+	require.Len(t, report.Prompt, 1)
+	assert.Equal(t, "original prompt", report.Prompt[0].Content)
+
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	assert.Equal(t, []string{"original prompt", "original prompt"}, state.plaintexts)
+}
+
+// TestHTTPClientRunsConcurrentChatsWithOneNegotiation verifies one HTTP Client shares a session without serializing inference.
+func TestHTTPClientRunsConcurrentChatsWithOneNegotiation(t *testing.T) {
+	state := newHTTPRecoveryTestServer(t)
+	bothStarted := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce sync.Once
+	var releaseOnce sync.Once
+	releaseRequests := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseRequests()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req dashScopeGatewayHTTPRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		switch action, _ := req.Input["action"].(string); action {
+		case "key_negotiation":
+			state.handleKeyNegotiation(w, r, req)
+		case "inference":
+			sessionKey := state.recordInferenceRequest(r, req)
+			state.mu.Lock()
+			inferenceCount := state.inferences
+			state.mu.Unlock()
+			if inferenceCount == 2 {
+				startedOnce.Do(func() { close(bothStarted) })
+			}
+			<-release
+			state.writeNonStreamInference(w, sessionKey, "answer")
+		default:
+			require.FailNow(t, "unexpected action", action)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewClient(&Options{
+		Endpoint:                  server.URL + "/api/v1/services",
+		APIKey:                    "test-api-key",
+		Model:                     "test-model",
+		DisableTransparencyReport: true,
+	})
+	require.NoError(t, err)
+	defer client.Close()
+	client.addPubKeyCache(state.serverPubKeyPEM, &AttestationResult{VerifiedAt: time.Now()})
+
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			_, chatErr := client.Chat(context.Background(), &ChatCompletionRequest{
+				Messages: []Message{{Role: "user", Content: "hello"}},
+			})
+			errs <- chatErr
+		}()
+	}
+
+	select {
+	case <-bothStarted:
+	case <-time.After(time.Second):
+		require.FailNow(t, "HTTP Chat calls did not reach inference concurrently")
+	}
+	releaseRequests()
+	for i := 0; i < 2; i++ {
+		require.NoError(t, <-errs)
+	}
+
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	assert.Equal(t, 1, state.keyNegotiations)
+	assert.Equal(t, 2, state.inferences)
+}
+
+// TestHTTPClientCoordinatesConcurrentRecovery verifies concurrent failures trigger only one replacement negotiation.
+func TestHTTPClientCoordinatesConcurrentRecovery(t *testing.T) {
+	state := newHTTPRecoveryTestServer(t)
+	firstAttemptsReady := make(chan struct{})
+	var readyOnce sync.Once
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req dashScopeGatewayHTTPRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		switch action, _ := req.Input["action"].(string); action {
+		case "key_negotiation":
+			state.handleKeyNegotiation(w, r, req)
+		case "inference":
+			sessionKey := state.recordInferenceRequest(r, req)
+			state.mu.Lock()
+			inferenceCount := state.inferences
+			state.mu.Unlock()
+			if inferenceCount <= 2 {
+				if inferenceCount == 2 {
+					readyOnce.Do(func() { close(firstAttemptsReady) })
+				}
+				<-firstAttemptsReady
+				writeSessionUnavailable(w)
+				return
+			}
+			state.writeNonStreamInference(w, sessionKey, "answer")
+		default:
+			require.FailNow(t, "unexpected action", action)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewClient(&Options{
+		Endpoint:                  server.URL + "/api/v1/services",
+		APIKey:                    "test-api-key",
+		Model:                     "test-model",
+		DisableTransparencyReport: true,
+	})
+	require.NoError(t, err)
+	defer client.Close()
+	client.addPubKeyCache(state.serverPubKeyPEM, &AttestationResult{VerifiedAt: time.Now()})
+
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			_, chatErr := client.Chat(context.Background(), &ChatCompletionRequest{
+				Messages: []Message{{Role: "user", Content: "hello"}},
+			})
+			errs <- chatErr
+		}()
+	}
+	for i := 0; i < 2; i++ {
+		require.NoError(t, <-errs)
+	}
+
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	assert.Equal(t, 2, state.keyNegotiations)
+	assert.Equal(t, 4, state.inferences)
+	require.Len(t, state.sessionIDs, 2)
+	assert.Equal(t, state.sessionIDs[0], state.sessionIDs[1])
+}
+
+// TestHTTPClientRecoveryDoesNotInvalidateInFlightRequest verifies replacing the current key leaves requests using the previous key intact.
+func TestHTTPClientRecoveryDoesNotInvalidateInFlightRequest(t *testing.T) {
+	state := newHTTPRecoveryTestServer(t)
+	firstInferenceStarted := make(chan struct{})
+	releaseFirstInference := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFirst := func() { releaseOnce.Do(func() { close(releaseFirstInference) }) }
+	defer releaseFirst()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req dashScopeGatewayHTTPRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		switch action, _ := req.Input["action"].(string); action {
+		case "key_negotiation":
+			state.handleKeyNegotiation(w, r, req)
+		case "inference":
+			sessionKey := state.recordInferenceRequest(r, req)
+			state.mu.Lock()
+			inferenceCount := state.inferences
+			state.mu.Unlock()
+			switch inferenceCount {
+			case 1:
+				close(firstInferenceStarted)
+				<-releaseFirstInference
+				state.writeNonStreamInference(w, sessionKey, "answer-from-key-1")
+			case 2:
+				writeSessionUnavailable(w)
+			default:
+				state.writeNonStreamInference(w, sessionKey, "answer-from-key-2")
+			}
+		default:
+			require.FailNow(t, "unexpected action", action)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewClient(&Options{
+		Endpoint:                  server.URL + "/api/v1/services",
+		APIKey:                    "test-api-key",
+		Model:                     "test-model",
+		DisableTransparencyReport: true,
+	})
+	require.NoError(t, err)
+	defer client.Close()
+	client.addPubKeyCache(state.serverPubKeyPEM, &AttestationResult{VerifiedAt: time.Now()})
+
+	type chatResult struct {
+		completion *ChatCompletion
+		err        error
+	}
+	firstResult := make(chan chatResult, 1)
+	go func() {
+		completion, chatErr := client.Chat(context.Background(), &ChatCompletionRequest{
+			Messages: []Message{{Role: "user", Content: "request-using-key-1"}},
+		})
+		firstResult <- chatResult{completion: completion, err: chatErr}
+	}()
+
+	select {
+	case <-firstInferenceStarted:
+	case <-time.After(time.Second):
+		releaseFirst()
+		require.FailNow(t, "first inference did not start")
+	}
+
+	secondCompletion, err := client.Chat(context.Background(), &ChatCompletionRequest{
+		Messages: []Message{{Role: "user", Content: "request-recovered-to-key-2"}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "answer-from-key-2", secondCompletion.Content)
+
+	transport, ok := client.transport.(*httpTransport)
+	require.True(t, ok)
+	transport.mu.Lock()
+	currentKeyID := transport.current.sessionKeyID
+	transport.mu.Unlock()
+	assert.Equal(t, "key-2", currentKeyID)
+
+	releaseFirst()
+	result := <-firstResult
+	require.NoError(t, result.err)
+	require.NotNil(t, result.completion)
+	assert.Equal(t, "answer-from-key-1", result.completion.Content)
+
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	assert.Equal(t, 2, state.keyNegotiations)
+	assert.Equal(t, 3, state.inferences)
+	assert.Equal(t, []string{
+		"request-using-key-1",
+		"request-recovered-to-key-2",
+		"request-recovered-to-key-2",
+	}, state.plaintexts)
+	require.Len(t, state.sessionIDs, 2)
+	assert.Equal(t, state.sessionIDs[0], state.sessionIDs[1])
+}
+
+// TestHTTPClientRotatesSessionIDOnSecondRecovery verifies repeated sticky-path failures escape to a new path.
+func TestHTTPClientRotatesSessionIDOnSecondRecovery(t *testing.T) {
+	state := newHTTPRecoveryTestServer(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req dashScopeGatewayHTTPRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		switch action, _ := req.Input["action"].(string); action {
+		case "key_negotiation":
+			state.handleKeyNegotiation(w, r, req)
+		case "inference":
+			sessionKey := state.recordInferenceRequest(r, req)
+			state.mu.Lock()
+			inferenceCount := state.inferences
+			state.mu.Unlock()
+			if inferenceCount <= 2 {
+				writeSessionUnavailable(w)
+				return
+			}
+			state.writeNonStreamInference(w, sessionKey, "answer")
+		default:
+			require.FailNow(t, "unexpected action", action)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewClient(&Options{
+		Endpoint:                  server.URL + "/api/v1/services",
+		APIKey:                    "test-api-key",
+		Model:                     "test-model",
+		DisableTransparencyReport: true,
+	})
+	require.NoError(t, err)
+	defer client.Close()
+	client.addPubKeyCache(state.serverPubKeyPEM, &AttestationResult{VerifiedAt: time.Now()})
+
+	_, err = client.Chat(context.Background(), &ChatCompletionRequest{
+		Messages: []Message{{Role: "user", Content: "hello"}},
+	})
+	require.NoError(t, err)
+
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	assert.Equal(t, 3, state.keyNegotiations)
+	assert.Equal(t, 3, state.inferences)
+	require.Len(t, state.sessionIDs, 3)
+	assert.Equal(t, state.sessionIDs[0], state.sessionIDs[1])
+	assert.NotEqual(t, state.sessionIDs[1], state.sessionIDs[2])
+}
+
+func TestBuildParametersOmitsRequestID(t *testing.T) {
+	params, err := buildParameters(&ChatCompletionRequest{
+		RequestID: "req-123",
+		Stream:    true,
+		MaxTokens: Int(8),
+	}, []byte("01234567890123456789012345678901"))
+	require.NoError(t, err)
+
+	if _, ok := params["request_id"]; ok {
+		require.FailNow(t, "request_id must not be sent as a model parameter")
+	}
+	if _, ok := params["RequestID"]; ok {
+		require.FailNow(t, "RequestID must not be sent as a model parameter")
+	}
+	assert.Equal(t, float64(8), params["max_tokens"])
+}
+
+func TestExtractResponseContentIncludesReasoningContent(t *testing.T) {
+	sessionKey := []byte("01234567890123456789012345678901")
+	encryptedContent, err := encryptContent("answer", sessionKey)
+	require.NoError(t, err)
+	encryptedReasoning, err := encryptContent("thinking", sessionKey)
+	require.NoError(t, err)
+	encryptedSecondContent, err := encryptContent("second answer", sessionKey)
+	require.NoError(t, err)
+
+	output, err := json.Marshal(InferenceOutput{
+		Choices: []InferenceChoice{{
+			Index:        0,
+			FinishReason: "length",
+			Message: &ResponseMessage{
+				Role:             "assistant",
+				Content:          encryptedContent,
+				ReasoningContent: encryptedReasoning,
+			},
+		}, {
+			Index:        1,
+			FinishReason: "stop",
+			Message: &ResponseMessage{
+				Role:    "assistant",
+				Content: encryptedSecondContent,
+			},
+		}},
+	})
+	require.NoError(t, err)
+	usage, err := json.Marshal(TokenUsage{PromptTokens: 1, CompletionTokens: 2, TotalTokens: 3})
+	require.NoError(t, err)
+
+	parsedOutput, parsedUsage, err := parseInferenceResponse(&DashScopeMessage{
+		Payload: DashScopePayload{
+			Output: output,
+			Usage:  usage,
+		},
+	})
+	require.NoError(t, err)
+	completion, err := completionFromInferenceResponse(parsedOutput, parsedUsage, sessionKey, nil)
+	require.NoError(t, err)
+
+	require.Len(t, completion.Choices, 2)
+	assert.Equal(t, "answer", completion.Choices[0].Content)
+	assert.Equal(t, "thinking", completion.Choices[0].ReasoningContent)
+	assert.Empty(t, completion.Choices[0].Reasoning)
+	assert.Equal(t, "length", completion.Choices[0].FinishReason)
+	assert.Equal(t, 0, completion.Choices[0].Index)
+	assert.Equal(t, 1, completion.Choices[1].Index)
+	assert.Equal(t, "second answer", completion.Choices[1].Content)
+	assert.Equal(t, "stop", completion.Choices[1].FinishReason)
+	assert.Equal(t, TokenUsage{PromptTokens: 1, CompletionTokens: 2, TotalTokens: 3}, completion.Usage)
+}
+
+func TestExtractResponseContentWithReasoningField(t *testing.T) {
+	sessionKey := []byte("01234567890123456789012345678901")
+	encryptedContent, err := encryptContent("answer", sessionKey)
+	require.NoError(t, err)
+	encryptedReasoning, err := encryptContent("thinking", sessionKey)
+	require.NoError(t, err)
+
+	output := []byte(`{"choices":[{"message":{"role":"assistant","content":` +
+		strconv.Quote(encryptedContent) + `,"reasoning":` + strconv.Quote(encryptedReasoning) + `}}]}`)
+
+	parsedOutput, parsedUsage, err := parseInferenceResponse(&DashScopeMessage{
+		Payload: DashScopePayload{Output: output},
+	})
+	require.NoError(t, err)
+	completion, err := completionFromInferenceResponse(parsedOutput, parsedUsage, sessionKey, nil)
+	require.NoError(t, err)
+
+	require.Len(t, completion.Choices, 1)
+	assert.Equal(t, "answer", completion.Choices[0].Content)
+	assert.Empty(t, completion.Choices[0].ReasoningContent)
+	assert.Equal(t, "thinking", completion.Choices[0].Reasoning)
+}
+
+func TestExtractResponseContentWithBothReasoningFields(t *testing.T) {
+	sessionKey := []byte("01234567890123456789012345678901")
+	encryptedContent, err := encryptContent("answer", sessionKey)
+	require.NoError(t, err)
+	encryptedReasoningContent, err := encryptContent("thinking-content", sessionKey)
+	require.NoError(t, err)
+	encryptedReasoning, err := encryptContent("thinking", sessionKey)
+	require.NoError(t, err)
+
+	output, err := json.Marshal(InferenceOutput{
+		Choices: []InferenceChoice{{
+			Message: &ResponseMessage{
+				Role:             "assistant",
+				Content:          encryptedContent,
+				ReasoningContent: encryptedReasoningContent,
+				Reasoning:        encryptedReasoning,
+			},
+		}},
+	})
+	require.NoError(t, err)
+
+	parsedOutput, parsedUsage, err := parseInferenceResponse(&DashScopeMessage{
+		Payload: DashScopePayload{Output: output},
+	})
+	require.NoError(t, err)
+	completion, err := completionFromInferenceResponse(parsedOutput, parsedUsage, sessionKey, nil)
+	require.NoError(t, err)
+
+	require.Len(t, completion.Choices, 1)
+	assert.Equal(t, "answer", completion.Choices[0].Content)
+	assert.Equal(t, "thinking-content", completion.Choices[0].ReasoningContent)
+	assert.Equal(t, "thinking", completion.Choices[0].Reasoning)
+}
+
+// TestWebSocketChatMutexSerializesCalls verifies that one WebSocket client allows only one active Chat lifecycle.
+func TestWebSocketChatMutexSerializesCalls(t *testing.T) {
+	transport := newWebSocketTransport(&Client{})
+
+	transport.chatMu.Lock()
+	acquiredSecond := make(chan struct{})
+
+	go func() {
+		transport.chatMu.Lock()
+		defer transport.chatMu.Unlock()
+		close(acquiredSecond)
+	}()
+
+	select {
+	case <-acquiredSecond:
+		require.FailNow(t, "second chat acquired lock before first released it")
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	transport.chatMu.Unlock()
+
+	select {
+	case <-acquiredSecond:
+	case <-time.After(time.Second):
+		require.FailNow(t, "second chat did not acquire lock after first released it")
+	}
+}
+
+// TestWebSocketCloseWaitsForActiveChat verifies Close does not close a WebSocket session while Chat is active.
+func TestWebSocketCloseWaitsForActiveChat(t *testing.T) {
+	client := &Client{}
+	transport := newWebSocketTransport(client)
+	client.transport = transport
+	transport.chatMu.Lock()
+	closed := make(chan error)
+
+	go func() {
+		closed <- client.Close()
+	}()
+
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+		require.FailNow(t, "Close returned before active Chat lock was released")
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	transport.chatMu.Unlock()
+
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		require.FailNow(t, "Close did not return after active Chat lock was released")
+	}
+}
+
+func TestCloseSendsStopForReuseSession(t *testing.T) {
+	sessionKey := []byte("01234567890123456789012345678901")
+	received := make(chan DashScopeMessage, 1)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		var msg DashScopeMessage
+		require.NoError(t, conn.ReadJSON(&msg))
+		received <- msg
+
+		require.NoError(t, conn.WriteJSON(DashScopeMessage{
+			Header: DashScopeHeader{
+				TaskID:     msg.Header.TaskID,
+				Event:      "task-finished",
+				StatusCode: 200,
+				StatusName: "Success",
+			},
+			Payload: DashScopePayload{},
+		}))
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	conn, _, err := websocket.DefaultDialer.DialContext(context.Background(), wsURL, nil)
+	require.NoError(t, err)
+
+	client := &Client{reuseSession: true}
+	transport := newWebSocketTransport(client)
+	client.transport = transport
+	transport.current = newWebSocketSession(conn, sessionKey, nil, "task-close")
+
+	require.NoError(t, client.Close())
+	assert.Nil(t, transport.current)
+
+	select {
+	case msg := <-received:
+		assert.Equal(t, "task-close", msg.Header.TaskID)
+		assert.Equal(t, "finish-task", msg.Header.Action)
+		assert.Equal(t, "duplex", msg.Header.Streaming)
+		assert.Equal(t, "stop", msg.Payload.Input["action"])
+	case <-time.After(time.Second):
+		require.FailNow(t, "server did not receive finish-task stop")
+	}
+}
+
+// TestWebSocketNonStreamFailureWritesTransparencyReport verifies failed WS requests retain their task and attestation metadata.
+func TestWebSocketNonStreamFailureWritesTransparencyReport(t *testing.T) {
+	clientConn, serverConn, cleanup := newTestWSPair(t)
+	defer cleanup()
+
+	serverErr := make(chan error, 1)
+	go func() {
+		if _, _, err := serverConn.ReadMessage(); err != nil {
+			serverErr <- err
+			return
+		}
+		serverErr <- serverConn.WriteJSON(DashScopeMessage{Header: DashScopeHeader{
+			TaskID:       "ws-sync-failed",
+			Event:        "task-failed",
+			ErrorName:    "InvalidParameter",
+			ErrorMessage: "ws sync failed",
+		}})
+	}()
+
+	reportDir := t.TempDir()
+	client := &Client{
+		model:        "test-model",
+		reportWriter: newReportWriter(reportDir),
+		reuseSession: true,
+	}
+	transport := newWebSocketTransport(client)
+	client.transport = transport
+	transport.current = newWebSocketSession(clientConn, []byte("01234567890123456789012345678901"), &AttestationResult{
+		VerifiedAt: time.Now(),
+		Bundle:     attestation.AttestationBundle{TEEType: "TDX", Evidence: json.RawMessage(`{}`)},
+	}, "ws-sync-failed")
+
+	completion, err := client.Chat(context.Background(), &ChatCompletionRequest{
+		Messages: []Message{{Role: "user", Content: "ws sync failure prompt"}},
+	})
+	require.Error(t, err)
+	assert.Nil(t, completion)
+	require.NoError(t, <-serverErr)
+	client.reuseSession = false
+	require.NoError(t, client.Close())
+
+	record := readSingleTransparencyReport(t, reportDir)
+	assert.Equal(t, "ws-sync-failed", record.RequestID)
+	assert.Equal(t, "failed", record.Status)
+	assert.Contains(t, record.Error, "ws sync failed")
+	assert.NotEmpty(t, record.AttestationMaterialID)
+}
+
+// TestWebSocketStreamFailureWritesTransparencyReport verifies WS stream failures are recorded only after the final event.
+func TestWebSocketStreamFailureWritesTransparencyReport(t *testing.T) {
+	clientConn, serverConn, cleanup := newTestWSPair(t)
+	defer cleanup()
+	requestReceived := make(chan struct{})
+	releaseError := make(chan struct{})
+	serverErr := make(chan error, 1)
+	go func() {
+		if _, _, err := serverConn.ReadMessage(); err != nil {
+			serverErr <- err
+			return
+		}
+		close(requestReceived)
+		<-releaseError
+		serverErr <- serverConn.WriteJSON(DashScopeMessage{Header: DashScopeHeader{
+			TaskID:       "ws-stream-failed",
+			Event:        "task-failed",
+			ErrorName:    "InvalidParameter",
+			ErrorMessage: "ws stream failed",
+		}})
+	}()
+
+	reportDir := t.TempDir()
+	client := &Client{
+		model:        "test-model",
+		reportWriter: newReportWriter(reportDir),
+		reuseSession: true,
+	}
+	transport := newWebSocketTransport(client)
+	client.transport = transport
+	transport.current = newWebSocketSession(clientConn, []byte("01234567890123456789012345678901"), &AttestationResult{
+		VerifiedAt: time.Now(),
+		Bundle:     attestation.AttestationBundle{TEEType: "TDX", Evidence: json.RawMessage(`{}`)},
+	}, "ws-stream-failed")
+
+	req := &ChatCompletionRequest{
+		Messages: []Message{{Role: "user", Content: "original ws stream prompt"}},
+		Stream:   true,
+	}
+	completion, err := client.Chat(context.Background(), req)
+	require.NoError(t, err)
+	<-requestReceived
+	req.Messages[0].Content = "mutated after Chat returned"
+	close(releaseError)
+	for range completion.Chunks {
+	}
+	for range completion.ToolCallChunks {
+	}
+	<-completion.streamDone
+	require.Error(t, completion.Error)
+	require.NoError(t, <-serverErr)
+	client.reuseSession = false
+	require.NoError(t, client.Close())
+
+	record := readSingleTransparencyReport(t, reportDir)
+	assert.Equal(t, "ws-stream-failed", record.RequestID)
+	assert.Equal(t, "failed", record.Status)
+	assert.Contains(t, record.Error, "ws stream failed")
+	require.Len(t, record.Prompt, 1)
+	assert.Equal(t, "original ws stream prompt", record.Prompt[0].Content)
+	assert.NotEmpty(t, record.AttestationMaterialID)
+}
+
+// TestChatStreamHoldsLockUntilChunksClose verifies streaming Chat holds the client lock until the stream ends.
+func TestChatStreamHoldsLockUntilChunksClose(t *testing.T) {
+	sessionKey := []byte("01234567890123456789012345678901")
+	finishStream := make(chan struct{})
+	serverErrors := make(chan error, 8)
+	reportServerError := func(err error) bool {
+		if err == nil {
+			return false
+		}
+		serverErrors <- err
+		return true
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if reportServerError(err) {
+			return
+		}
+		defer conn.Close()
+
+		_, _, err = conn.ReadMessage()
+		if reportServerError(err) {
+			return
+		}
+
+		encryptedChunk, err := encryptContent("hello", sessionKey)
+		if reportServerError(err) {
+			return
+		}
+		output, err := json.Marshal(InferenceOutput{
+			Choices: []InferenceChoice{{Delta: &ResponseMessage{Content: encryptedChunk}}},
+		})
+		if reportServerError(err) {
+			return
+		}
+		err = conn.WriteJSON(DashScopeMessage{
+			Header:  DashScopeHeader{Event: "result-generated"},
+			Payload: DashScopePayload{Output: output},
+		})
+		if reportServerError(err) {
+			return
+		}
+
+		<-finishStream
+
+		output, err = json.Marshal(InferenceOutput{
+			Choices: []InferenceChoice{{FinishReason: "stop"}},
+		})
+		if reportServerError(err) {
+			return
+		}
+		err = conn.WriteJSON(DashScopeMessage{
+			Header:  DashScopeHeader{Event: "result-generated"},
+			Payload: DashScopePayload{Output: output},
+		})
+		_ = reportServerError(err)
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	conn, _, err := websocket.DefaultDialer.DialContext(context.Background(), wsURL, nil)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	client := &Client{
+		model:        "test-model",
+		reuseSession: true,
+	}
+	transport := newWebSocketTransport(client)
+	client.transport = transport
+	transport.current = newWebSocketSession(conn, sessionKey, nil, "task-1")
+
+	req := &ChatCompletionRequest{
+		Messages: []Message{{Role: "user", Content: "hi"}},
+		Stream:   true,
+	}
+	completion, err := client.Chat(context.Background(), req)
+	require.NoError(t, err)
+	require.NotNil(t, completion)
+	assert.Nil(t, req.StreamOptions)
+
+	select {
+	case chunk := <-completion.Chunks:
+		assert.Equal(t, "hello", chunk)
+	case <-time.After(time.Second):
+		require.FailNow(t, "stream did not return the first chunk")
+	}
+
+	acquiredSecond := make(chan struct{})
+	go func() {
+		transport.chatMu.Lock()
+		defer transport.chatMu.Unlock()
+		close(acquiredSecond)
+	}()
+
+	select {
+	case <-acquiredSecond:
+		require.FailNow(t, "chat lock was released before stream completed")
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	close(finishStream)
+	for range completion.Chunks {
+	}
+
+	select {
+	case <-acquiredSecond:
+	case <-time.After(time.Second):
+		require.FailNow(t, "chat lock was not released after stream completed")
+	}
+	select {
+	case err := <-serverErrors:
+		require.NoError(t, err)
+	default:
+	}
+}
+
+func TestChatStreamProcessesToolCallDeltaBeforeFinish(t *testing.T) {
+	sessionKey := []byte("01234567890123456789012345678901")
+	serverErrors := make(chan error, 8)
+	reportServerError := func(err error) bool {
+		if err == nil {
+			return false
+		}
+		serverErrors <- err
+		return true
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if reportServerError(err) {
+			return
+		}
+		defer conn.Close()
+
+		_, _, err = conn.ReadMessage()
+		if reportServerError(err) {
+			return
+		}
+
+		name, err := encryptContent("get_current_weather", sessionKey)
+		if reportServerError(err) {
+			return
+		}
+		argsHead, err := encryptContent(`{"location": "Boston, MA"`, sessionKey)
+		if reportServerError(err) {
+			return
+		}
+		argsTail, err := encryptContent(`}`, sessionKey)
+		if reportServerError(err) {
+			return
+		}
+
+		toolCallIndex := 0
+		output, err := json.Marshal(InferenceOutput{
+			Choices: []InferenceChoice{{
+				Index: 0,
+				Delta: &ResponseMessage{ToolCalls: []ToolCall{{
+					Index: &toolCallIndex,
+					ID:    "call_1",
+					Type:  "function",
+					Function: FunctionCall{
+						Name:      name,
+						Arguments: argsHead,
+					},
+				}}},
+			}},
+		})
+		if reportServerError(err) {
+			return
+		}
+		err = conn.WriteJSON(DashScopeMessage{
+			Header:  DashScopeHeader{Event: "result-generated"},
+			Payload: DashScopePayload{Output: output},
+		})
+		if reportServerError(err) {
+			return
+		}
+
+		output, err = json.Marshal(InferenceOutput{
+			Choices: []InferenceChoice{{
+				Index:        0,
+				FinishReason: "tool_calls",
+				Delta: &ResponseMessage{ToolCalls: []ToolCall{{
+					Index: &toolCallIndex,
+					Function: FunctionCall{
+						Arguments: argsTail,
+					},
+				}}},
+			}},
+		})
+		if reportServerError(err) {
+			return
+		}
+		err = conn.WriteJSON(DashScopeMessage{
+			Header: DashScopeHeader{Event: "result-generated"},
+			Payload: DashScopePayload{
+				Output: output,
+				Usage:  json.RawMessage(`{"input_tokens":1,"output_tokens":2,"total_tokens":3}`),
+			},
+		})
+		_ = reportServerError(err)
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	conn, _, err := websocket.DefaultDialer.DialContext(context.Background(), wsURL, nil)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	client := &Client{
+		model:        "test-model",
+		reuseSession: true,
+	}
+	transport := newWebSocketTransport(client)
+	client.transport = transport
+	transport.current = newWebSocketSession(conn, sessionKey, nil, "task-1")
+
+	completion, err := client.Chat(context.Background(), &ChatCompletionRequest{
+		Messages: []Message{{Role: "user", Content: "hi"}},
+		Stream:   true,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, completion)
+
+	var gotName string
+	var gotArgs string
+	for chunk := range completion.ToolCallChunks {
+		if chunk.Name != "" {
+			gotName = chunk.Name
+		}
+		gotArgs += chunk.Arguments
+	}
+	for range completion.Chunks {
+	}
+
+	require.NoError(t, completion.Error)
+	assert.Equal(t, "get_current_weather", gotName)
+	assert.Equal(t, `{"location": "Boston, MA"}`, gotArgs)
+	assert.Equal(t, "tool_calls", completion.FinishReason)
+	assert.Equal(t, 3, completion.Usage.TotalTokens)
+
+	select {
+	case err := <-serverErrors:
+		require.NoError(t, err)
+	default:
+	}
+}

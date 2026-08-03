@@ -1,0 +1,626 @@
+// Copyright (c) 2026 Alibaba Group and its affiliates
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+
+//     http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sdk
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// TestHTTPClientCloseWaitsForActiveStream verifies Close does not clear the shared session while a stream is still using it.
+func TestHTTPClientCloseWaitsForActiveStream(t *testing.T) {
+	client := &Client{}
+	transport := newHTTPTransport(client)
+	client.transport = transport
+	transport.activeStreams.Add(1)
+
+	closed := make(chan error)
+	go func() {
+		closed <- client.Close()
+	}()
+
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+		require.FailNow(t, "Close returned before the active HTTP stream finished")
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	transport.activeStreams.Done()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		require.FailNow(t, "Close did not return after the active HTTP stream finished")
+	}
+}
+
+// TestHTTPSessionForRequestWaitsForRecovery verifies new requests do not reuse a key while its replacement negotiation is running.
+func TestHTTPSessionForRequestWaitsForRecovery(t *testing.T) {
+	oldSession := &httpSession{sessionID: "session-1", sessionKeyID: "key-1", sessionKey: []byte("old")}
+	newSession := &httpSession{sessionID: "session-1", sessionKeyID: "key-2", sessionKey: []byte("new")}
+	negotiation := &httpSessionNegotiation{done: make(chan struct{})}
+	transport := &httpTransport{current: oldSession, negotiation: negotiation}
+
+	result := make(chan *httpSession, 1)
+	errs := make(chan error, 1)
+	go func() {
+		session, err := transport.sessionForRequest(context.Background(), nil, false)
+		result <- session
+		errs <- err
+	}()
+
+	select {
+	case <-result:
+		require.FailNow(t, "request reused the old session during recovery")
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	transport.mu.Lock()
+	transport.current = newSession
+	transport.negotiation = nil
+	close(negotiation.done)
+	transport.mu.Unlock()
+
+	var session *httpSession
+	select {
+	case session = <-result:
+	case <-time.After(time.Second):
+		require.FailNow(t, "request did not resume after recovery")
+	}
+	require.NoError(t, <-errs)
+	defer session.Close()
+	assert.Equal(t, "key-2", session.sessionKeyID)
+	assert.Equal(t, []byte("new"), session.sessionKey)
+}
+
+// TestHTTPKeyNegotiationHasIndependentTimeout verifies a stalled gateway request cannot block one Client indefinitely.
+func TestHTTPKeyNegotiationHasIndependentTimeout(t *testing.T) {
+	releaseRequest := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseRequest) }) }
+	defer release()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-releaseRequest
+	}))
+	defer server.Close()
+
+	client, err := NewClient(&Options{
+		Endpoint:                  server.URL + "/api/v1/services",
+		APIKey:                    "test-api-key",
+		Model:                     "test-model",
+		DisableTransparencyReport: true,
+	})
+	require.NoError(t, err)
+	defer client.Close()
+	transport, ok := client.transport.(*httpTransport)
+	require.True(t, ok)
+	transport.negotiationTimeout = 20 * time.Millisecond
+
+	started := time.Now()
+	_, err = transport.sessionForRequest(context.Background(), nil, false)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(started), time.Second)
+	release()
+}
+
+// TestHTTPKeyNegotiationWaiterRetriesAfterLeaderTimeout verifies one stalled caller does not fail the other waiting callers.
+func TestHTTPKeyNegotiationWaiterRetriesAfterLeaderTimeout(t *testing.T) {
+	state := newHTTPRecoveryTestServer(t)
+	firstNegotiationStarted := make(chan struct{})
+	releaseFirstNegotiation := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFirst := func() { releaseOnce.Do(func() { close(releaseFirstNegotiation) }) }
+	defer releaseFirst()
+
+	var negotiationMu sync.Mutex
+	negotiationCount := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req dashScopeGatewayHTTPRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		negotiationMu.Lock()
+		negotiationCount++
+		requestNumber := negotiationCount
+		negotiationMu.Unlock()
+		if requestNumber == 1 {
+			close(firstNegotiationStarted)
+			<-releaseFirstNegotiation
+			return
+		}
+		state.handleKeyNegotiation(w, r, req)
+	}))
+	defer server.Close()
+
+	client, err := NewClient(&Options{
+		Endpoint:                  server.URL + "/api/v1/services",
+		APIKey:                    "test-api-key",
+		Model:                     "test-model",
+		DisableTransparencyReport: true,
+	})
+	require.NoError(t, err)
+	defer client.Close()
+	client.addPubKeyCache(state.serverPubKeyPEM, &AttestationResult{VerifiedAt: time.Now()})
+	transport := client.transport.(*httpTransport)
+	transport.negotiationTimeout = 20 * time.Millisecond
+
+	firstErr := make(chan error, 1)
+	go func() {
+		_, prepareErr := transport.sessionForRequest(context.Background(), nil, false)
+		firstErr <- prepareErr
+	}()
+	select {
+	case <-firstNegotiationStarted:
+	case <-time.After(time.Second):
+		require.FailNow(t, "first key negotiation did not start")
+	}
+
+	secondResult := make(chan *httpSession, 1)
+	secondErr := make(chan error, 1)
+	go func() {
+		session, prepareErr := transport.sessionForRequest(context.Background(), nil, false)
+		secondResult <- session
+		secondErr <- prepareErr
+	}()
+
+	assert.ErrorIs(t, <-firstErr, context.DeadlineExceeded)
+	var session *httpSession
+	select {
+	case session = <-secondResult:
+	case <-time.After(time.Second):
+		require.FailNow(t, "waiting request did not retry key negotiation")
+	}
+	require.NoError(t, <-secondErr)
+	require.NotNil(t, session)
+	session.Close()
+
+	negotiationMu.Lock()
+	assert.Equal(t, 2, negotiationCount)
+	negotiationMu.Unlock()
+	releaseFirst()
+}
+
+// TestSnapshotHTTPStreamRequestCopiesMutableFields verifies asynchronous retries cannot observe caller mutations.
+func TestSnapshotHTTPStreamRequestCopiesMutableFields(t *testing.T) {
+	temperature := 0.5
+	toolCallIndex := 1
+	req := &ChatCompletionRequest{
+		Messages: []Message{{
+			Role: "user",
+			ContentParts: []ContentPart{{
+				Type:     "image_url",
+				ImageURL: &ImageURL{URL: "original-image"},
+			}},
+			ToolCalls: []ToolCall{{
+				Index: &toolCallIndex,
+				ID:    "original-tool-call",
+			}},
+		}},
+		Temperature:    &temperature,
+		Stop:           []string{"original-stop"},
+		ResponseFormat: json.RawMessage(`{"type":"json_object"}`),
+		StreamOptions:  &StreamOptions{IncludeUsage: true},
+		Tools: []Tool{{
+			Type: "function",
+			Function: FunctionSchema{
+				Name:       "original-tool",
+				Parameters: map[string]interface{}{"nested": map[string]interface{}{"value": "original-tool-value"}},
+			},
+		}},
+		ChatTemplateKwargs: map[string]interface{}{"nested": map[string]interface{}{"value": "original-kwarg"}},
+	}
+
+	snapshot, err := snapshotHTTPStreamRequest(req)
+	require.NoError(t, err)
+
+	*req.Temperature = 0.9
+	req.Stop[0] = "mutated-stop"
+	req.ResponseFormat[0] = '['
+	req.StreamOptions.IncludeUsage = false
+	req.Messages[0].ContentParts[0].ImageURL.URL = "mutated-image"
+	*req.Messages[0].ToolCalls[0].Index = 2
+	req.Tools[0].Function.Parameters["nested"].(map[string]interface{})["value"] = "mutated-tool-value"
+	req.ChatTemplateKwargs["nested"].(map[string]interface{})["value"] = "mutated-kwarg"
+
+	assert.Equal(t, 0.5, *snapshot.Temperature)
+	assert.Equal(t, "original-stop", snapshot.Stop[0])
+	assert.JSONEq(t, `{"type":"json_object"}`, string(snapshot.ResponseFormat))
+	assert.True(t, snapshot.StreamOptions.IncludeUsage)
+	assert.Equal(t, "original-image", snapshot.Messages[0].ContentParts[0].ImageURL.URL)
+	assert.Equal(t, 1, *snapshot.Messages[0].ToolCalls[0].Index)
+	assert.Equal(t, "original-tool-value", snapshot.Tools[0].Function.Parameters["nested"].(map[string]interface{})["value"])
+	assert.Equal(t, "original-kwarg", snapshot.ChatTemplateKwargs["nested"].(map[string]interface{})["value"])
+}
+
+// TestPostDashScopeHTTPSendsGatewayEnvelope verifies HTTP requests use the documented gateway body shape.
+func TestPostDashScopeHTTPSendsGatewayEnvelope(t *testing.T) {
+	var gotBody map[string]interface{}
+	var gotAuthorization string
+	var gotSessionID string
+	var gotUserAgent string
+	var gotSDKUserAgent string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuthorization = r.Header.Get("Authorization")
+		gotSessionID = r.Header.Get(dashScopeSessionIDHeader)
+		gotUserAgent = r.Header.Get("User-Agent")
+		gotSDKUserAgent = r.Header.Get(dashScopeSDKUserAgentHeader)
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&gotBody))
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-Id", "req-header-success")
+		_, _ = w.Write([]byte(`{"request_id":"req-body-success","output":{"protocol_version":1},"usage":{}}`))
+	}))
+	defer server.Close()
+
+	resp, err := postDashScopeHTTP(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", &dashScopeGatewayHTTPRequest{
+		Task:  "text-generation",
+		Model: "test-model",
+		Input: map[string]interface{}{
+			"action":           "key_negotiation",
+			"protocol_version": float64(1),
+		},
+		Parameters: map[string]interface{}{"stream": false},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, "req-body-success", resp.RequestID)
+
+	assert.Equal(t, "Bearer test-api-key", gotAuthorization)
+	assert.Equal(t, "sess-001", gotSessionID)
+	assert.Equal(t, sdkUserAgent(), gotUserAgent)
+	assert.Equal(t, sdkUserAgent(), gotSDKUserAgent)
+	assert.Equal(t, "text-generation", gotBody["task"])
+	assert.Equal(t, "test-model", gotBody["model"])
+	assert.Contains(t, gotBody, "input")
+	assert.Contains(t, gotBody, "parameters")
+	input, ok := gotBody["input"].(map[string]interface{})
+	require.True(t, ok)
+	assert.NotContains(t, input, "session_id")
+	assert.NotContains(t, gotBody, "header")
+	assert.NotContains(t, gotBody, "payload")
+}
+
+// TestPostDashScopeHTTPStreamSendsSDKUserAgent verifies streaming HTTP requests report the same SDK metadata as WebSocket requests.
+func TestPostDashScopeHTTPStreamSendsSDKUserAgent(t *testing.T) {
+	var gotUserAgent string
+	var gotSDKUserAgent string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUserAgent = r.Header.Get("User-Agent")
+		gotSDKUserAgent = r.Header.Get(dashScopeSDKUserAgentHeader)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer server.Close()
+
+	resp, err := postDashScopeHTTPStream(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", &dashScopeGatewayHTTPRequest{
+		Model:      "test-model",
+		Input:      map[string]interface{}{"action": "inference"},
+		Parameters: map[string]interface{}{"stream": true},
+	})
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	assert.Equal(t, sdkUserAgent(), gotUserAgent)
+	assert.Equal(t, sdkUserAgent(), gotSDKUserAgent)
+}
+
+// TestPostDashScopeHTTPStreamAcceptsSSEErrorStatus verifies gateway-mapped HTTP errors remain available to the SSE event parser.
+func TestPostDashScopeHTTPStreamAcceptsSSEErrorStatus(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte("event:error\n:HTTP_STATUS/400\ndata:{\"code\":\"InvalidParameter\",\"message\":\"invalid\"}\n\n"))
+	}))
+	defer server.Close()
+
+	resp, err := postDashScopeHTTPStream(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", &dashScopeGatewayHTTPRequest{})
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+}
+
+// TestPostDashScopeHTTPStreamRejectsNonSSEErrorStatus verifies ordinary HTTP errors still fail before stream processing.
+func TestPostDashScopeHTTPStreamRejectsNonSSEErrorStatus(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"code":"InvalidParameter","message":"invalid","request_id":"req-json-error"}`))
+	}))
+	defer server.Close()
+
+	_, err := postDashScopeHTTPStream(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", &dashScopeGatewayHTTPRequest{})
+	require.Error(t, err)
+	assert.Equal(t, "req-json-error", RequestIDFromError(err))
+}
+
+// TestPostDashScopeHTTPSuccessFallsBackToHeaderRequestID verifies successful HTTP responses keep header request ids.
+func TestPostDashScopeHTTPSuccessFallsBackToHeaderRequestID(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-DashScope-RequestId", "req-header-success")
+		_, _ = w.Write([]byte(`{"output":{"protocol_version":1},"usage":{}}`))
+	}))
+	defer server.Close()
+
+	resp, err := postDashScopeHTTP(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", &dashScopeGatewayHTTPRequest{
+		Model:      "test-model",
+		Input:      map[string]interface{}{"action": "inference"},
+		Parameters: map[string]interface{}{},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, "req-header-success", resp.RequestID)
+}
+
+func TestPostDashScopeHTTPDecodeErrorKeepsHeaderRequestID(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Request-Id", "req-invalid-success")
+		_, _ = w.Write([]byte(`{"output":`))
+	}))
+	defer server.Close()
+
+	_, err := postDashScopeHTTP(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", &dashScopeGatewayHTTPRequest{})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to decode HTTP response")
+	assert.Equal(t, "req-invalid-success", RequestIDFromError(err))
+}
+
+func TestHTTPKeyNegotiationLocalFailureKeepsGatewayRequestID(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"request_id":"req-key-negotiation","output":{"protocol_version":999}}`))
+	}))
+	defer server.Close()
+
+	client := &Client{
+		endpoint: server.URL,
+		apiKey:   "test-api-key",
+		model:    "test-model",
+		route:    routeForModel("test-model"),
+	}
+	transport := newHTTPTransport(client)
+	transport.http = server.Client()
+
+	_, _, _, err := transport.performKeyNegotiation(context.Background(), "sess-001")
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unsupported protocol_version")
+	assert.Equal(t, "req-key-negotiation", RequestIDFromError(err))
+	var apiErr *APIError
+	assert.False(t, errors.As(err, &apiErr), "local verification failures must not become API errors")
+}
+
+func TestHTTPInferenceLocalFailureKeepsGatewayRequestID(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"request_id":"req-inference","output":{"protocol_version":999},"usage":{}}`))
+	}))
+	defer server.Close()
+
+	client := &Client{
+		endpoint: server.URL,
+		apiKey:   "test-api-key",
+		model:    "test-model",
+		route:    routeForModel("test-model"),
+	}
+	transport := newHTTPTransport(client)
+	transport.http = server.Client()
+	session := &httpSession{
+		sessionKey:   make([]byte, 32),
+		sessionKeyID: "key-001",
+		sessionID:    "sess-001",
+	}
+
+	_, err := transport.performInference(context.Background(), session, &ChatCompletionRequest{
+		Messages: []Message{{Role: "user", Content: "hello"}},
+	})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unsupported protocol_version")
+	assert.Equal(t, "req-inference", RequestIDFromError(err))
+}
+
+// TestDashScopeGatewayHTTPErrorIncludesRequestID verifies gateway errors keep request ids for log lookup.
+func TestDashScopeGatewayHTTPErrorIncludesRequestID(t *testing.T) {
+	err := dashScopeGatewayHTTPError(http.StatusInternalServerError, []byte(`{
+		"request_id":"req-gateway-001",
+		"code":"InternalError",
+		"message":"Receive batching backend response failed!"
+	}`), nil)
+
+	var apiErr *APIError
+	require.True(t, errors.As(err, &apiErr))
+	assert.Equal(t, http.StatusInternalServerError, apiErr.StatusCode)
+	assert.Equal(t, "InternalError", apiErr.Code)
+	assert.Equal(t, "req-gateway-001", apiErr.RequestID)
+	assert.Equal(t, "Receive batching backend response failed! (request_id: req-gateway-001)", err.Error())
+}
+
+// TestDashScopeGatewayHTTPErrorIncludesLegacyRequestID verifies old gateway errors keep camel-case request ids.
+func TestDashScopeGatewayHTTPErrorIncludesLegacyRequestID(t *testing.T) {
+	err := dashScopeGatewayHTTPError(http.StatusBadRequest, []byte(`{
+		"requestId":"req-gateway-legacy-001",
+		"code":"InvalidParameter",
+		"message":"invalid protocol_version"
+	}`), nil)
+
+	var apiErr *APIError
+	require.True(t, errors.As(err, &apiErr))
+	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+	assert.Equal(t, "InvalidParameter", apiErr.Code)
+	assert.Equal(t, "req-gateway-legacy-001", apiErr.RequestID)
+	assert.Equal(t, "invalid protocol_version (request_id: req-gateway-legacy-001)", err.Error())
+}
+
+// TestDashScopeGatewayHTTPErrorFallsBackToHeaderRequestID verifies request ids can come from response headers.
+func TestDashScopeGatewayHTTPErrorFallsBackToHeaderRequestID(t *testing.T) {
+	header := http.Header{}
+	header.Set("X-Request-Id", "req-header-001")
+
+	err := dashScopeGatewayHTTPError(http.StatusInternalServerError, []byte(`{
+		"code":"InternalError",
+		"message":"Receive batching backend response failed!"
+	}`), header)
+
+	var apiErr *APIError
+	require.True(t, errors.As(err, &apiErr))
+	assert.Equal(t, "req-header-001", apiErr.RequestID)
+	assert.Equal(t, "Receive batching backend response failed! (request_id: req-header-001)", err.Error())
+}
+
+func TestDashScopeGatewayHTTPErrorParsesSSEDataEnvelope(t *testing.T) {
+	err := dashScopeGatewayHTTPError(http.StatusBadRequest, []byte(`data:{
+		"request_id":"req-too-large",
+		"code":"BadRequest.TooLarge",
+		"message":"Exceeded limit on max bytes to request body : 6291456"
+	}`), nil)
+
+	var apiErr *APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+	assert.Equal(t, "BadRequest.TooLarge", apiErr.Code)
+	assert.Equal(t, "Exceeded limit on max bytes to request body : 6291456", apiErr.Message)
+	assert.Equal(t, "req-too-large", apiErr.RequestID)
+}
+
+func TestDashScopeGatewayHTTPErrorPreservesStatusForUnstructuredBody(t *testing.T) {
+	header := http.Header{}
+	header.Set("X-Request-Id", "req-unstructured")
+
+	err := dashScopeGatewayHTTPError(http.StatusBadGateway, []byte("upstream unavailable"), header)
+
+	var apiErr *APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+	assert.Equal(t, "HTTP gateway returned status 502: upstream unavailable", apiErr.Message)
+	assert.Equal(t, "req-unstructured", apiErr.RequestID)
+}
+
+// TestDashScopeMessageFromHTTPStreamDataReturnsRequestID verifies SSE data request ids are preserved.
+func TestDashScopeMessageFromHTTPStreamDataReturnsRequestID(t *testing.T) {
+	msg, requestID, err := dashScopeMessageFromHTTPStreamData([]byte(`{"request_id":"req-stream-001","output":{"choices":[{"index":0,"delta":{"content":"x"}}],"protocol_version":1}}`))
+	require.NoError(t, err)
+	require.NotNil(t, msg)
+	assert.Equal(t, "req-stream-001", requestID)
+}
+
+func TestDecryptHTTPGatewayErrorPreservesMetadata(t *testing.T) {
+	sessionKey := []byte("0123456789abcdef0123456789abcdef")
+	encrypted, err := encryptContent("max_tokens must be at least 1, got -10", sessionKey)
+	require.NoError(t, err)
+
+	got := decryptHTTPGatewayError(&APIError{
+		StatusCode: http.StatusBadRequest,
+		Code:       "InvalidParameter",
+		Message:    encryptedBackendErrorStatusPrefix + encrypted,
+		RequestID:  "req-http-400",
+	}, sessionKey)
+
+	var apiErr *APIError
+	require.ErrorAs(t, got, &apiErr)
+	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+	assert.Equal(t, "InvalidParameter", apiErr.Code)
+	assert.Equal(t, "max_tokens must be at least 1, got -10", apiErr.Message)
+	assert.Equal(t, "req-http-400", apiErr.RequestID)
+}
+
+func TestReadStreamResponseReturnsDecryptedGatewayError(t *testing.T) {
+	sessionKey := []byte("0123456789abcdef0123456789abcdef")
+	encrypted, err := encryptContent("max_tokens must be at least 1, got -10", sessionKey)
+	require.NoError(t, err)
+
+	body := fmt.Sprintf("event:error\n:HTTP_STATUS/400\ndata:{\"code\":\"InvalidParameter\",\"message\":%q,\"request_id\":\"req-stream-400\"}\n\n", encryptedBackendErrorStatusPrefix+encrypted)
+	transport := &httpTransport{}
+	completion := &ChatCompletion{}
+	delivered := false
+	retry, got := transport.readStreamResponse(
+		context.Background(),
+		&http.Response{Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}},
+		&httpSession{sessionKey: sessionKey},
+		completion,
+		make(chan string, 1),
+		make(chan ToolCallDelta, 1),
+		nil,
+		&delivered,
+	)
+
+	assert.False(t, retry)
+	var apiErr *APIError
+	require.ErrorAs(t, got, &apiErr)
+	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+	assert.Equal(t, "InvalidParameter", apiErr.Code)
+	assert.Equal(t, "max_tokens must be at least 1, got -10", apiErr.Message)
+	assert.Equal(t, "req-stream-400", apiErr.RequestID)
+	assert.Equal(t, "req-stream-400", completion.RequestID)
+}
+
+// TestReadStreamResponseRejectsPrematureEOF verifies an incomplete SSE response is not reported as success.
+func TestReadStreamResponseRejectsPrematureEOF(t *testing.T) {
+	transport := &httpTransport{}
+	delivered := false
+
+	retry, err := transport.readStreamResponse(
+		context.Background(),
+		&http.Response{Body: io.NopCloser(strings.NewReader("data:{\"usage\":{\"total_tokens\":1}}\n\n"))},
+		&httpSession{},
+		&ChatCompletion{},
+		make(chan string, 1),
+		make(chan ToolCallDelta, 1),
+		nil,
+		&delivered,
+	)
+
+	assert.False(t, retry)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+// TestReadStreamResponseAcceptsDoneEvent verifies the SSE completion marker ends a stream successfully.
+func TestReadStreamResponseAcceptsDoneEvent(t *testing.T) {
+	transport := &httpTransport{}
+	delivered := false
+
+	retry, err := transport.readStreamResponse(
+		context.Background(),
+		&http.Response{Body: io.NopCloser(strings.NewReader("data:[DONE]\n\n"))},
+		&httpSession{},
+		&ChatCompletion{},
+		make(chan string, 1),
+		make(chan ToolCallDelta, 1),
+		nil,
+		&delivered,
+	)
+
+	assert.False(t, retry)
+	require.NoError(t, err)
+}
+
+// TestRecoverableHTTPSessionErrorsOnlyRetriesUnavailable verifies capacity pressure does not trigger renegotiation.
+func TestRecoverableHTTPSessionErrorsOnlyRetriesUnavailable(t *testing.T) {
+	assert.True(t, isRecoverableHTTPSessionError(&APIError{Code: sessionKeyUnavailableCode}))
+	assert.False(t, isRecoverableHTTPSessionError(&APIError{Code: "SessionKeyLimitExceeded"}))
+}

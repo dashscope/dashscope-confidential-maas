@@ -1,0 +1,304 @@
+# Confidential Model as a Service on Alibaba Cloud Model Studio
+
+> 中文版：[README_zh.md](README_zh.md)
+
+## Project Overview
+
+CMaaS (Confidential Model as a Service) is an attested inference solution built on Trusted Execution Environment (TEE, e.g., Intel TDX) technology. It addresses data privacy challenges in AI inference through TEE isolation, end-to-end encryption, and remote attestation.
+
+The system builds trust through three key dimensions: **Secure Channel** for end-to-end encrypted communication, **Attested Node** for verifiable execution environment, and **Verified Code** for auditable software provenance. Together, these dimensions provide comprehensive security guarantees:
+
+- **End-to-End Encryption** An application-layer secure channel is established on top of HTTPS, encrypting the entire communication path from the client to the confidential inference node. Each node generates a random root private key for session key negotiation, with a unique ephemeral key derived for every session. All keys reside exclusively in encrypted volatile memory, are never persisted to disk, and are destroyed upon session termination.
+
+- **Security Hardening & Integrity Measurement** Leveraging a dual-layered defense of chip-level hardware isolation and software hardening, the system performs full-stack integrity measurement of the boot chain and runtime environment. At the block storage level, the root partition's integrity is protected by a Merkle Tree, while the data partition is encrypted with one-time keys to ensure confidentiality.
+
+- **Software & Hardware Transparency** Clients can directly verify the authenticity of the hardware-generated remote attestation report with the TEE vendor. Furthermore, they can inspect a public transparency log to confirm the integrity of the server-side software artifacts.
+
+## How to Use
+
+### Overview
+
+The CMaaS Client SDK abstracts the complexity of various security hardening into simple, easy-to-use APIs, enabling developers to integrate confidential inference capabilities into their applications with minimal code changes.
+
+- **SDK Library** (`sdk/`): Core client implementation with attestation, verification and encryption
+- **CLI Tool** (`cmd/cmaas-client/`): Command-line tool demonstrating SDK usage
+- **OpenAI-Compatible Proxy** (`cmd/openai-proxy/`): HTTP server that exposes `/v1/chat/completions` backed by the SDK, so existing OpenAI clients (Python/JS SDKs, vLLM benchmark tools, etc.) can access the confidential inference service without code changes
+- **Anthropic-Compatible Proxy** (`cmd/anthropic-proxy/`): HTTP server that exposes `/v1/messages` for the Anthropic Messages API, so Anthropic SDKs and Claude Code can target the confidential inference service by only changing `base_url`
+- **Audit Tool** (`cmd/cmaas-audit/`): Offline verification of local transparency reports
+
+The SDK provides a high-level `Client` API that manages the following areas:
+
+1. **Transport Management**: Manages same-node routing, concurrent requests, and automatic session recovery over the Model Studio HTTP/SSE path
+2. **TEE Attestation**: Verifies TEE Quote signatures and EventLog integrity, with public key caching to reduce overhead in load-balanced deployments
+3. **Transparency Log Verification**: Verifies release manifests against transparency logs service, ensuring the inference node runs a known, audited software version
+4. **Encrypted Requests**: Implements RA-based key negotiation and end-to-end encryption for all inference data
+
+The design ensures that plaintext prompts and responses never leave the client's local environment or the TEE's isolated memory, providing end-to-end confidentiality throughout the inference lifecycle.
+
+### Quick Start (CLI)
+
+The CMaaS CLI serves as a reference implementation and testing utility for confidential inference.
+
+#### Build and Run
+
+```bash
+# From the repository root
+make client
+
+export DASHSCOPE_API_KEY=your_api_key
+bin/cmaas-client \
+  --endpoint https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services \
+  --model    <code> \
+  --prompt   "What is confidential computing?" \
+  --stream
+```
+
+#### CLI Options
+
+| Flag | Required | Default | Description |
+|------|----------|---------|-------------|
+| `--endpoint` | Yes | *(none)* | Model Studio gateway endpoint |
+| `--model`    | Yes | *(none)* | Model name for gateway routing |
+| `--prompt`   | Yes | *(none)* | Inference prompt to send |
+| `--stream`   | No  | `false`  | Enable streaming mode |
+| `--allow-attestation-fallback` | No | `false` | Allow automatic fallback when attestation fails; see the security implications below |
+
+**Note**: The `DASHSCOPE_API_KEY` environment variable must be set for authentication.
+
+### Quick Start (SDK)
+
+The `ChatCompletionRequest` sampling parameters (e.g. `Temperature`, `TopP`, `MaxTokens`) follow the naming conventions of the OpenAI Chat Completion API for familiarity. The SDK also supports function/tool calling (`Tools`, `ToolChoice`, `ParallelToolCalls`), reasoning models (`ReasoningContent`/`Reasoning` fields and `ThinkingTokenBudget`), and structured streaming via `Deltas` / `ToolCallChunks` channels.
+
+```go
+client, _ := sdk.NewClient(&sdk.Options{
+    Endpoint: "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services", // Model Studio gateway endpoint
+    APIKey:   os.Getenv("DASHSCOPE_API_KEY"),                                  // Model Studio API key
+    Model:    "<code>",                                                        // Model code on Model Studio
+})
+defer client.Close()
+
+completion, _ := client.Chat(context.Background(), &sdk.ChatCompletionRequest{
+    Messages: []sdk.Message{
+        {Role: "user", Content: "What is confidential computing?"},
+    },
+    MaxTokens:   sdk.Int(2048),   // maximum response tokens (adjust as-needed)
+    Temperature: sdk.Float(0.7),  // temperature (adjust as needed)
+})
+
+// Decrypted inference result
+fmt.Println("Response:", completion.Content)
+
+// Inspect attestation result
+fmt.Printf("Verified At: %v\n", completion.Attestation.VerifiedAt)
+fmt.Printf("TEE Type: %s\n", completion.Attestation.Bundle.TEEType)
+```
+
+#### Streaming Inference
+
+```go
+completion, _ := client.Chat(ctx, &sdk.ChatCompletionRequest{
+    Messages: []sdk.Message{{Role: "user", Content: "Write a story"}},
+    Stream:   true,
+    MaxTokens:   sdk.Int(2048),
+    Temperature: sdk.Float(0.7),
+})
+
+// Read and print streaming chunks as they arrive
+for chunk := range completion.Chunks {
+    fmt.Print(chunk)
+}
+fmt.Println() // Newline after streaming completes
+
+// Inspect attestation result
+fmt.Printf("Verified At: %v\n", completion.Attestation.VerifiedAt)
+fmt.Printf("TEE Type: %s\n", completion.Attestation.Bundle.TEEType)
+```
+
+#### SDK Options
+
+Currently the SDK exposes a simple `Options` structure for configuration:
+
+```go
+sdk.NewClient(&sdk.Options{
+    Endpoint string     // Model Studio gateway endpoint (required)
+    APIKey   string     // Model Studio API key (required)
+    Model    string     // Model code on Model Studio (required)
+
+    PubKeyCacheTTL           time.Duration // Public key cache TTL (default: 12h, -1 to disable)
+    AllowAttestationFallback bool          // Allow automatic fallback on attestation failure (default: false)
+
+    TransparencyLogs          []sdk.TransparencyLogConfig // Trusted transparency log instance configurations
+    TransparencyReportDir     string                      // Audit report directory (default: OS-specific)
+    DisableTransparencyReport bool                        // Disable local audit report persistence
+})
+```
+
+**Options Details**:
+
+- **`Endpoint`**: Model Studio gateway endpoint.
+
+- **`PubKeyCacheTTL`**: Remote attestation verification requires fetching collateral from the TEE vendor and querying transparency log inclusion proofs, which may introduce significant latency. To reduce this overhead, the SDK caches verified server public keys. In load-balanced deployments, the client may connect to multiple backend nodes, and the cache significantly accelerates subsequent connections to previously verified nodes. Set this value to `-1` to disable the cache and force full verification every time.
+
+- **`AllowAttestationFallback`**: Disabled by default. When enabled, failures in remote attestation reports, transparency logs, or measurement verification may fall back instead of aborting. Ephemeral-key signature verification and key derivation remain mandatory, but the returned result has a zero `VerifiedAt`.
+
+- **`TransparencyLogs`**: Configures trusted transparency log instances. When empty, the SDK uses its built-in Sigstore Rekor configuration.
+
+- **`TransparencyReportDir`**: Specifies the directory where transparency reports which are auditable are stored. When empty, OS-specific defaults are used:
+  - macOS: `~/Library/Application Support/dashscope-confidential-maas/transparency-reports/`
+  - Linux: `$XDG_DATA_HOME/dashscope-confidential-maas/transparency-reports/`
+  - Windows: `%APPDATA%\dashscope-confidential-maas\transparency-reports\`
+
+- **`DisableTransparencyReport`**: Set to `true` to disable local persistence of transparency reports.
+
+### Compatible HTTP Proxies
+
+For integrations that already speak OpenAI or Anthropic protocols, the repository ships two local HTTP proxies built on top of the SDK. Each worker owns an independent CMaaS client, and requests within its session are routed to the same backend node whenever possible.
+
+> **Note**: Both proxies handle plaintext API requests and must run within the user's trusted environment.
+
+The `X-DashScope-CMaaS-Proxy-Affinity` request header lets requests with the same identifier select the same proxy worker; requests without it use round-robin selection. The header is used only for affinity routing and is not an authentication or tenant-isolation boundary.
+
+#### OpenAI-Compatible Proxy (`cmd/openai-proxy/`)
+
+Implements the relevant subset of the OpenAI HTTP API, with support for streaming, function/tool calling, and reasoning model fields (`reasoning_content`, `thinking_budget`, `enable_thinking`).
+
+```bash
+# From the repository root
+make openai-proxy
+
+export DASHSCOPE_API_KEY=your_api_key
+bin/openai-proxy \
+  --endpoint https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services \
+  --model    <code> \
+  --listen   :8080 \
+  --workers  8
+```
+
+Endpoints:
+- `POST /v1/chat/completions` — OpenAI Chat Completions (streaming and non-streaming)
+- `GET  /v1/models` — minimal model list
+
+Flags:
+
+| Flag | Required | Default | Description |
+|------|----------|---------|-------------|
+| `--endpoint`  | Yes | *(none)* | Model Studio gateway endpoint |
+| `--model`     | Yes | *(none)* | Model name passed to the gateway for routing |
+| `--served-model-name` | No | `--model` | Model name exposed to API clients |
+| `--listen`    | No  | `:8080`  | HTTP listen address |
+| `--workers`   | No  | `8`      | Number of CMaaS clients (each corresponds to a fixed backend routing path) |
+| `--max-concurrency` | No | `0` | Maximum concurrent HTTP-backend requests (`0` disables the limit) |
+| `--cache-ttl` | No  | `12h`    | Public key cache TTL (`0` disables the cache) |
+
+`DASHSCOPE_API_KEY` must be set in the environment.
+
+Example using `curl` against the chat endpoint:
+
+```bash
+curl http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "<code>",
+    "messages": [
+      {"role": "system", "content": "You are a helpful assistant."},
+      {"role": "user",   "content": "What is confidential computing?"}
+    ],
+    "temperature": 0.7,
+    "max_tokens": 128,
+    "stream": false
+  }'
+```
+
+Example with the OpenAI Python SDK (chat completions):
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8080/v1", api_key="ignored")
+resp = client.chat.completions.create(
+    model="<code>",
+    messages=[
+        {"role": "system", "content": "You are a helpful assistant."},
+        {"role": "user",   "content": "What is confidential computing?"},
+    ],
+    temperature=0.7,
+    max_tokens=128,
+)
+print(resp.choices[0].message.content)
+```
+
+#### Anthropic-Compatible Proxy (`cmd/anthropic-proxy/`)
+
+Exposes the Anthropic Messages API so the official Anthropic SDKs and the Claude Code CLI can be pointed at a CMaaS backend. The proxy translates the Anthropic protocol into the SDK's OpenAI-shaped request, and translates the response back into Anthropic-style streaming events (`message_start` / `content_block_*` / `message_delta` / `message_stop`).
+
+```bash
+# From the repository root
+make anthropic-proxy
+
+export DASHSCOPE_API_KEY=your_api_key
+bin/anthropic-proxy \
+  --endpoint https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services \
+  --model    <code> \
+  --listen   :8080 \
+  --workers  8
+```
+
+Endpoints:
+- `POST /v1/messages` — Anthropic Messages API (streaming and non-streaming)
+- `GET  /v1/models`   — single-model list reflecting the `--model` flag
+
+Flags are generally the same as the OpenAI proxy. `DASHSCOPE_API_KEY` must also be set in the environment.
+
+Example with the Anthropic Python SDK:
+
+```python
+import anthropic
+
+client = anthropic.Anthropic(base_url="http://localhost:8080", api_key="ignored")
+resp = client.messages.create(
+    model="<code>",
+    max_tokens=128,
+    messages=[{"role": "user", "content": "What is confidential computing?"}],
+)
+print(resp.content[0].text)
+```
+
+Both proxies log a per-request correlation id (`chatcmpl-…` / `msg_…`) alongside the `request_id` or `task_id` to support troubleshooting. Either proxy can explicitly enable attestation fallback with `CMAAS_ALLOW_ATTESTATION_FALLBACK=true`; enabling fallback emits a security warning.
+
+Set `CMAAS_DEBUG=true` to enable SDK debug logs. In `openai-proxy` and `anthropic-proxy`, the same setting also logs complete plaintext HTTP request and response bodies, including prompts, tool arguments, and model output.
+
+#### Attestation Result
+
+Each inference will bind an `AttestationResult` that provides transparency into the TEE server's identity and integrity:
+
+- **`VerifiedAt`**: Timestamp when the attestation was performed
+- **`Bundle`**: Contains the full attestation bundle including TEE type, server public key, TEE evidence, and transparency data
+
+Call `result.TEEDetailsJSON()` to extract TEE-specific key fields as JSON. For Intel TDX environments (currently supported), this includes:
+- **MRTD**: Initial TD measurement (VM configuration and initial code)
+- **RTMR[0-3]**: Runtime measurement registers for firmware, kernel, and application layers
+- **TD Attributes**: Trust domain configuration attributes
+- **Debug Enabled**: Whether the TEE is running in debug mode
+
+#### Transparency Log Verification
+
+> Transparency log verification strengthens the trust chain by ensuring the inference node runs a known, audited software version—not just any code that happens to produce valid TEE measurements.
+
+During key negotiation, the SDK automatically performs the following transparency verification steps:
+
+1. **Verify Log Entry Integrity**: Validates each proof entry's DSSE envelope signature, RFC 6962 Merkle inclusion proof, and signed checkpoint against the transparency log's public keys
+2. **Verify Payload Hash**: Confirms that the release manifest's SHA-256 hash (JCS-canonicalized) matches the payload hash recorded in the log entry
+3. **Validate TEE Measurements**: Validates the TEE measurements from the TEE evidence (for TDX: measurements from Quote, UKI hash and container digests from EventLog) against the expected values in the verified release manifest
+
+If any step fails, key negotiation is aborted; only explicitly enabling `AllowAttestationFallback` permits fallback and continuation.
+
+**Transparency Reports**
+
+After each completed inference call, the SDK appends a record to a daily, process-specific `reports-YYYY-MM-DD-PID.jsonl` file. Identical attestation materials are stored separately under `attestation-materials/` and referenced by content hash. Records include:
+- The request prompt
+- Request status and error information
+- Whether attestation fallback was used and the corresponding verification failure reason
+- Session binding fields and verification timestamps
+- A reference to the TEE evidence and transparency data when negotiation completed
+
+These reports provide a locally persisted and verifiable trail for offline auditing and security review. For offline verification, see the [CMaaS Audit Tool](cmd/cmaas-audit/README.md).

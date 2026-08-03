@@ -1,0 +1,306 @@
+# 阿里云百炼机密推理服务
+
+> English version: [README.md](README.md)
+
+## 项目简介
+
+CMaaS（Confidential Model as a Service，机密推理服务）是一套基于可信执行环境（TEE，例如 Intel TDX）构建的可验证推理解决方案。它通过 TEE 隔离、端到端加密以及远程证明等机制解决 AI 推理过程中的数据隐私问题。
+
+系统从以下三个关键维度构建信任：**安全通道（Secure Channel）** 提供端到端加密的通信链路；**可证明节点（Attested Node）** 提供可验证的执行环境；**可验证代码（Verified Code）** 提供可审计的软件供应链证明。三者共同提供完整的安全保证：
+
+- **端到端加密**：在 HTTPS 之上建立业务层加密通道，覆盖从客户端到机密推理节点的完整链路。每台节点随机生成根私钥用于会话密钥协商，每次会话独立派生临时密钥；所有密钥仅驻留于加密的易失性存储中，不落盘、不持久化，会话结束即销毁
+- **安全加固与度量**：依托芯片级硬件隔离与软件加固双重机制，对启动链路及运行时环境实施全链路度量；块存储层面，根分区基于 Merkle Tree 机制保障完整性，数据分区采用一次性密钥加密保障机密性
+- **软硬件透明度**：客户端直接访问 TEE 厂商验证硬件生成的远程证明报告真实性，并检查透明日志服务以确认服务端软件制品的完整性
+
+## 如何使用
+
+### 总览
+
+CMaaS 客户端 SDK 将各类安全加固机制的复杂性抽象为简单易用的 API，开发者只需做极小的代码改动，就能在应用中集成机密推理能力。
+
+- **SDK 库** (`sdk/`)：核心客户端实现，包含远程证明、验证与加密逻辑
+- **CLI 工具** (`cmd/cmaas-client/`)：演示 SDK 用法的命令行工具
+- **OpenAI 兼容代理** (`cmd/openai-proxy/`)：基于 SDK 的 HTTP 服务，对外暴露 `/v1/chat/completions`，使现有的 OpenAI 客户端（Python/JS SDK、vLLM 压测工具等）无需改动即可接入机密推理服务
+- **Anthropic 兼容代理** (`cmd/anthropic-proxy/`)：基于 SDK 的 HTTP 服务，对外暴露 `/v1/messages`，使 Anthropic SDK 和 Claude Code 仅需修改 `base_url` 即可接入机密推理服务
+- **审计工具** (`cmd/cmaas-audit/`)：用于离线验证本地透明度报告
+
+SDK 通过高层 `Client` API 在内部对以下几方面进行管理：
+
+1. **传输管理**：管理百炼 HTTP/SSE 链路的同节点路由、并发请求与自动会话恢复
+2. **TEE 远程证明**：验证 TEE Quote 签名与 EventLog 完整性，并通过公钥缓存降低负载均衡部署下的开销
+3. **透明日志验证**：基于透明日志服务校验 release manifest，确保推理节点运行的是经过审计的已知软件版本
+4. **加密请求**：基于 RA 进行密钥协商，并对所有推理数据进行端到端加密
+
+该设计确保明文 prompt 与响应永远不离开客户端本地或 TEE 隔离内存，从而在整个推理生命周期中提供端到端机密性。
+
+### 快速开始（CLI）
+
+CMaaS CLI 既是一个参考实现，也是机密推理的测试工具。
+
+#### 构建与运行
+
+```bash
+# 在代码库根目录执行
+make client
+
+export DASHSCOPE_API_KEY=your_api_key
+bin/cmaas-client \
+  --endpoint https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services \
+  --model    <code> \
+  --prompt   "What is confidential computing?" \
+  --stream
+```
+
+#### CLI 参数
+
+| 参数 | 是否必填 | 默认值 | 说明 |
+|------|----------|--------|------|
+| `--endpoint` | 是 | *(无)* | 百炼网关 endpoint 地址 |
+| `--model`    | 是 | *(无)* | 用于网关路由的模型名 |
+| `--prompt`   | 是 | *(无)* | 待发送的推理 prompt |
+| `--stream`   | 否 | `false` | 是否启用流式模式 |
+| `--allow-attestation-fallback` | 否 | `false` | 允许远程证明失败时自动降级；相关安全影响见下文 |
+
+**注意**：必须通过 `DASHSCOPE_API_KEY` 环境变量传入用于鉴权的 API Key。
+
+### 快速开始（SDK）
+
+`ChatCompletionRequest` 的采样参数（如 `Temperature`、`TopP`、`MaxTokens`）沿用 OpenAI Chat Completion API 的命名习惯，便于上手。SDK 同时支持函数/工具调用（`Tools`、`ToolChoice`、`ParallelToolCalls`）、推理类（reasoning）模型（`ReasoningContent`/`Reasoning` 字段以及 `ThinkingTokenBudget`），以及通过 `Deltas` / `ToolCallChunks` 通道支持结构化流式输出。
+
+```go
+client, _ := sdk.NewClient(&sdk.Options{
+    Endpoint: "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services", // 百炼网关 endpoint 地址
+    APIKey:   os.Getenv("DASHSCOPE_API_KEY"),                                   // 百炼 API Key
+    Model:    "<code>",                                                         // 百炼上的模型名
+})
+defer client.Close()
+
+completion, _ := client.Chat(context.Background(), &sdk.ChatCompletionRequest{
+    Messages: []sdk.Message{
+        {Role: "user", Content: "What is confidential computing?"},
+    },
+    MaxTokens:   sdk.Int(2048),   // 最大响应 token 数（按需调整）
+    Temperature: sdk.Float(0.7),  // 采样温度（按需调整）
+})
+
+// 已解密的推理结果
+fmt.Println("Response:", completion.Content)
+
+// 查看远程证明结果
+fmt.Printf("Verified At: %v\n", completion.Attestation.VerifiedAt)
+fmt.Printf("TEE Type: %s\n", completion.Attestation.Bundle.TEEType)
+```
+
+#### 流式推理
+
+```go
+completion, _ := client.Chat(ctx, &sdk.ChatCompletionRequest{
+    Messages: []sdk.Message{{Role: "user", Content: "Write a story"}},
+    Stream:   true,
+    MaxTokens:   sdk.Int(2048),
+    Temperature: sdk.Float(0.7),
+})
+
+// 边到达边打印流式分片
+for chunk := range completion.Chunks {
+    fmt.Print(chunk)
+}
+fmt.Println() // 流结束后补换行
+
+// 查看远程证明结果
+fmt.Printf("Verified At: %v\n", completion.Attestation.VerifiedAt)
+fmt.Printf("TEE Type: %s\n", completion.Attestation.Bundle.TEEType)
+```
+
+#### SDK 配置项
+
+当前 SDK 通过一个简洁的 `Options` 结构体进行配置：
+
+```go
+sdk.NewClient(&sdk.Options{
+    Endpoint string     // 百炼网关 endpoint 地址（必填）
+    APIKey   string     // 百炼 API Key（必填）
+    Model    string     // 百炼上的模型名（必填）
+
+    PubKeyCacheTTL           time.Duration // 服务端公钥缓存 TTL（默认 12h，-1 表示禁用）
+    AllowAttestationFallback bool          // 允许远程证明失败时自动降级（默认 false）
+
+    TransparencyLogs          []sdk.TransparencyLogConfig // 可信透明日志实例配置
+    TransparencyReportDir     string                      // 审计报告目录（默认随操作系统而定）
+    DisableTransparencyReport bool                        // 关闭本地审计报告持久化
+})
+```
+
+**字段详解**：
+
+- **`Endpoint`**：百炼网关 endpoint 地址。
+
+- **`PubKeyCacheTTL`**：远程证明验证需要从 TEE 厂商拉取 collateral，并查询透明日志的 inclusion proof，可能引入显著时延。为降低开销，SDK 支持对已验证的服务端公钥进行缓存。在负载均衡部署中，客户端可能连接到多个后端节点，缓存机制可以显著加速对已验证节点的再次连接。如希望强制每次都执行完整验证，可将该值设为 `-1` 以禁用缓存。
+
+- **`AllowAttestationFallback`**：默认关闭。开启后，允许在远程证明报告、透明日志或度量验证失败时进行降级。临时密钥签名验证和密钥派生仍然强制执行，但返回结果的 `VerifiedAt` 为零。
+
+- **`TransparencyLogs`**：配置可信透明日志实例。为空时使用 SDK 内置的 Sigstore Rekor 配置。
+
+- **`TransparencyReportDir`**：指定可审计的透明报告存储目录。为空时使用各操作系统的默认目录：
+  - macOS：`~/Library/Application Support/dashscope-confidential-maas/transparency-reports/`
+  - Linux：`$XDG_DATA_HOME/dashscope-confidential-maas/transparency-reports/`
+  - Windows：`%APPDATA%\dashscope-confidential-maas\transparency-reports\`
+
+- **`DisableTransparencyReport`**：设为 `true` 可关闭本地透明审计报告的持久化。
+
+### 协议兼容 HTTP 代理
+
+针对已经基于 OpenAI 或 Anthropic 协议构建的集成场景，本仓库提供两个基于 SDK 的本地 HTTP 代理。每个 worker 持有一个独立的 CMaaS 客户端，其会话内请求会被尽量路由到同一个后端节点。
+
+> **注意**：两个代理会处理明文 API 请求，必须运行在用户的可信环境中。
+
+`X-DashScope-CMaaS-Proxy-Affinity` 请求头可用于让具有相同标识的请求选择同一个代理 worker；未设置时按轮询选择。该请求头只用于亲和性路由，不作为鉴权或租户隔离边界。
+
+#### OpenAI 兼容代理 (`cmd/openai-proxy/`)
+
+实现了 OpenAI HTTP API 的相应功能，支持流式输出、函数/工具调用、推理类模型功能（`reasoning_content`、`thinking_budget`、`enable_thinking`）。
+
+```bash
+# 在代码库根目录执行
+make openai-proxy
+
+export DASHSCOPE_API_KEY=your_api_key
+bin/openai-proxy \
+  --endpoint https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services \
+  --model    <code> \
+  --listen   :8080 \
+  --workers  8
+```
+
+提供的端点：
+
+- `POST /v1/chat/completions`  —— OpenAI Chat Completions（支持流式与非流式）
+- `GET  /v1/models`            —— 极简模型列表
+
+参数：
+
+| 参数 | 是否必填 | 默认值 | 说明 |
+|------|----------|--------|------|
+| `--endpoint`  | 是 | *(无)*  | 百炼网关 endpoint 地址 |
+| `--model`     | 是 | *(无)*  | 用于网关路由的模型名 |
+| `--served-model-name` | 否 | `--model` | 对 API 客户端暴露的模型名 |
+| `--listen`    | 否 | `:8080` | HTTP 监听地址 |
+| `--workers`   | 否 | `8`     | CMaaS 客户端数量（每个客户端对应一条固定后端路由链路） |
+| `--max-concurrency` | 否 | `0` | HTTP 后端最大并发数（`0` 表示不限制） |
+| `--cache-ttl` | 否 | `12h`   | 服务端公钥缓存 TTL（`0` 表示禁用） |
+
+启动前需要在环境中设置 `DASHSCOPE_API_KEY`。
+
+`curl` 调用 chat 端点示例：
+
+```bash
+curl http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "<code>",
+    "messages": [
+      {"role": "system", "content": "You are a helpful assistant."},
+      {"role": "user",   "content": "What is confidential computing?"}
+    ],
+    "temperature": 0.7,
+    "max_tokens": 128,
+    "stream": false
+  }'
+```
+
+OpenAI Python SDK 调用 chat completions 示例：
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8080/v1", api_key="ignored")
+resp = client.chat.completions.create(
+    model="<code>",
+    messages=[
+        {"role": "system", "content": "You are a helpful assistant."},
+        {"role": "user",   "content": "What is confidential computing?"},
+    ],
+    temperature=0.7,
+    max_tokens=128,
+)
+print(resp.choices[0].message.content)
+```
+
+#### Anthropic 兼容代理 (`cmd/anthropic-proxy/`)
+
+对外提供 Anthropic Messages API，使官方 Anthropic SDK 以及 Claude Code CLI 能够直接接入 CMaaS 后端。代理会把 Anthropic 协议翻译成 SDK 内部的 OpenAI 形态请求；同时把响应再翻译回 Anthropic 风格的流式事件（`message_start` / `content_block_*` / `message_delta` / `message_stop`）。
+
+```bash
+# 在代码库根目录执行
+make anthropic-proxy
+
+export DASHSCOPE_API_KEY=your_api_key
+bin/anthropic-proxy \
+  --endpoint https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services \
+  --model    <code> \
+  --listen   :8080 \
+  --workers  8
+```
+
+提供的端点：
+
+- `POST /v1/messages` —— Anthropic Messages API（支持流式与非流式）
+- `GET  /v1/models`   —— 仅包含 `--model` 参数所指模型的列表
+
+参数与 OpenAI 代理基本一致，同样需要在环境中设置 `DASHSCOPE_API_KEY`。
+
+Anthropic Python SDK 调用示例：
+
+```python
+import anthropic
+
+client = anthropic.Anthropic(base_url="http://localhost:8080", api_key="ignored")
+resp = client.messages.create(
+    model="<code>",
+    max_tokens=128,
+    messages=[{"role": "user", "content": "What is confidential computing?"}],
+)
+print(resp.content[0].text)
+```
+
+两个代理在日志中都会打印每个请求的关联 ID（`chatcmpl-…` / `msg_…`），并与 `request_id` 或 `task_id` 一起输出，便于问题排查。两个代理均可通过 `CMAAS_ALLOW_ATTESTATION_FALLBACK=true` 显式启用远程证明 fallback，且启用 fallback 时会输出安全告警。
+
+设置 `CMAAS_DEBUG=true` 可启用 SDK debug 日志。在 `openai-proxy` 和 `anthropic-proxy` 中，同一开关还会记录完整的明文 HTTP 请求体与响应体，包括 prompt、工具参数和模型输出。
+
+#### 远程证明结果
+
+每次推理都会绑定一个 `AttestationResult`，提供该 TEE 服务端节点身份与完整性的可见信息：
+
+- **`VerifiedAt`**：执行远程证明的时间戳
+- **`Bundle`**：完整的 attestation bundle，包含 TEE 类型、服务端公钥、TEE evidence 和透明日志数据
+
+调用 `result.TEEDetailsJSON()` 可以拿到 TEE 相关关键字段的 JSON 表示。对于当前支持的 Intel TDX 环境，包括：
+
+- **MRTD**：TD 初始度量（VM 配置与初始代码的度量）
+- **RTMR[0-3]**：固件、内核、应用等运行时度量寄存器
+- **TD Attributes**：Trust Domain 的配置属性
+- **Debug Enabled**：TEE 是否处于 debug 模式
+
+#### 透明日志验证
+
+> 透明日志验证进一步加强了信任链：它确保推理节点上运行的是经过审计的、可知版本的软件，而不仅仅是某段恰好能产生合法 TEE 度量的代码。
+
+在密钥协商过程中，SDK 会自动执行以下透明日志验证步骤：
+
+1. **校验日志条目完整性**：对每条 proof 条目验证其 DSSE 签名信封、RFC 6962 Merkle 包含证明，并依据透明日志公钥校验签名后的 checkpoint
+2. **校验 Payload 哈希**：确认 release manifest 经过 JCS 规范化后的 SHA-256 与日志条目中记录的 payload 哈希一致
+3. **校验 TEE 度量**：将 TEE evidence 中的度量值（对于 TDX：Quote 中的度量、EventLog 中的 UKI 哈希与容器摘要）与已验证的 release manifest 中的预期值进行比对
+
+任一步骤失败时，密钥协商会被中止；只有显式启用 `AllowAttestationFallback` 时才允许降级继续。
+
+**透明审计报告**
+
+每次推理调用完成后，SDK 会向按日期和进程区分的 `reports-YYYY-MM-DD-PID.jsonl` 文件追加一条记录。相同的远程证明材料单独存放在 `attestation-materials/` 下，并通过内容哈希引用。记录包含：
+
+- 本次请求的 prompt
+- 请求状态和错误信息
+- 是否使用了远程证明 fallback，以及对应的验证失败原因
+- 会话绑定字段与验证时间戳
+- 协商完成时对应的 TEE evidence 和透明日志材料引用
+
+这些报告提供了一份持久化在本地、可离线审计与安全复核的可验证轨迹。离线验证方法参见 [CMaaS 审计工具](cmd/cmaas-audit/README_zh.md)。
