@@ -113,6 +113,56 @@ type anthropicUsage struct {
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 }
 
+// anthropicCacheReadInputTokens maps the OpenAI-compatible prompt cache
+// breakdown returned by vLLM onto Anthropic's cache-read usage field. The
+// backend currently does not expose cache-creation tokens, so callers must
+// leave CacheCreationInputTokens at zero rather than infer it.
+func anthropicCacheReadInputTokens(details map[string]interface{}) int {
+	value, ok := details["cached_tokens"]
+	if !ok {
+		return 0
+	}
+
+	var tokens int64
+	switch v := value.(type) {
+	case int:
+		tokens = int64(v)
+	case int64:
+		tokens = v
+	case float64:
+		tokens = int64(v)
+	case json.Number:
+		parsed, err := v.Int64()
+		if err != nil {
+			return 0
+		}
+		tokens = parsed
+	default:
+		return 0
+	}
+	if tokens <= 0 {
+		return 0
+	}
+	return int(tokens)
+}
+
+// mapAnthropicUsage converts the backend's OpenAI-compatible usage semantics
+// to DashScope's Anthropic-compatible semantics. OpenAI prompt_tokens includes
+// cached_tokens, while Anthropic reports cache reads separately from
+// input_tokens. Explicit cache creation is not supported by this proxy.
+func mapAnthropicUsage(usage sdk.TokenUsage) anthropicUsage {
+	cacheReadTokens := anthropicCacheReadInputTokens(usage.PromptTokensDetails)
+	inputTokens := usage.PromptTokens - cacheReadTokens
+	if inputTokens < 0 {
+		inputTokens = 0
+	}
+	return anthropicUsage{
+		InputTokens:          inputTokens,
+		OutputTokens:         usage.CompletionTokens,
+		CacheReadInputTokens: cacheReadTokens,
+	}
+}
+
 // anthropicResponse mirrors the openai-proxy convention of stashing
 // reasoning in a non-spec top-level side field (ReasoningContent) rather
 // than as an unsigned thinking block inside Content[]. The official
@@ -612,11 +662,10 @@ func (h *handler) messages(w http.ResponseWriter, r *http.Request) {
 		sdkRequestID = ""
 	}
 	sdkReq := &sdk.ChatCompletionRequest{
-		RequestID:        sdkRequestID,
-		Messages:         msgs,
-		Stream:           req.Stream,
-		StructuredStream: req.Stream,
-		MaxTokens:        sdk.Int(req.MaxTokens),
+		RequestID: sdkRequestID,
+		Messages:  msgs,
+		Stream:    req.Stream,
+		MaxTokens: sdk.Int(req.MaxTokens),
 	}
 	if err := applyMessageParameters(&req, sdkReq); err != nil {
 		writeAnthropicError(w, http.StatusBadRequest, "", err.Error(), requestID)
@@ -1354,10 +1403,7 @@ func (h *handler) writeResponse(w http.ResponseWriter, completion *sdk.ChatCompl
 		Model:        model,
 		StopReason:   &stopReason,
 		StopSequence: stopSequence,
-		Usage: anthropicUsage{
-			InputTokens:  completion.Usage.PromptTokens,
-			OutputTokens: completion.Usage.CompletionTokens,
-		},
+		Usage:        mapAnthropicUsage(completion.Usage),
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
@@ -1426,10 +1472,8 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 
 	// Content-block state machine. Anthropic streams emit content blocks
 	// strictly sequentially: content_block_start → deltas → content_block_stop
-	// before the next block starts. We lazily allocate Anthropic indices as
-	// either a text block (driven by completion.Chunks) or a tool_use block
-	// (driven by completion.ToolCallChunks), closing the previous block
-	// whenever the input source switches.
+	// before the next block starts. We lazily allocate Anthropic indices and
+	// close the previous block whenever the SDK chunk changes content type.
 	currentBlockIdx := -1
 	currentToolVLLMIdx := -1 // -1 means "current block is text (or none)"
 	currentBlockType := ""   // "text", "thinking", or "tool_use"
@@ -1545,30 +1589,22 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 		}
 	}
 
-	// Multiplex structured deltas (text + reasoning) and tool-call deltas.
-	deltas := completion.Deltas
-	toolChunks := completion.ToolCallChunks
-	for deltas != nil || toolChunks != nil {
-		select {
-		case d, ok := <-deltas:
-			if !ok {
-				deltas = nil
-				continue
-			}
-			if d.ReasoningContent != "" {
-				onThinking(d.ReasoningContent)
-			}
-			if d.Reasoning != "" && d.ReasoningContent == "" {
-				onThinking(d.Reasoning)
-			}
-			if d.Content != "" {
-				onText(d.Content)
-			}
-		case tc, ok := <-toolChunks:
-			if !ok {
-				toolChunks = nil
-				continue
-			}
+	chunks := completion.Chunks
+	for chunks != nil {
+		chunk, ok := <-chunks
+		if !ok {
+			break
+		}
+		if chunk.ReasoningContent != "" {
+			onThinking(chunk.ReasoningContent)
+		}
+		if chunk.Reasoning != "" && chunk.ReasoningContent == "" {
+			onThinking(chunk.Reasoning)
+		}
+		if chunk.Content != "" {
+			onText(chunk.Content)
+		}
+		for _, tc := range chunk.ToolCalls {
 			if toolChoiceNone {
 				continue // suppress tool calls when tool_choice is "none"
 			}
@@ -1612,12 +1648,7 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 			"stop_reason":   stopReason,
 			"stop_sequence": stopSequence,
 		},
-		"usage": map[string]any{
-			"input_tokens":                completion.Usage.PromptTokens,
-			"output_tokens":               completion.Usage.CompletionTokens,
-			"cache_read_input_tokens":     0,
-			"cache_creation_input_tokens": 0,
-		},
+		"usage": mapAnthropicUsage(completion.Usage),
 	})
 
 	writeEvent("message_stop", map[string]any{"type": "message_stop"})

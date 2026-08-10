@@ -31,12 +31,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestHTTPClientCloseWaitsForActiveStream verifies Close does not clear the shared session while a stream is still using it.
-func TestHTTPClientCloseWaitsForActiveStream(t *testing.T) {
-	client := &Client{}
+// TestHTTPClientCloseCancelsActiveStreamBeforeWaiting verifies shutdown releases an active stream before transport cleanup waits for it.
+func TestHTTPClientCloseCancelsActiveStreamBeforeWaiting(t *testing.T) {
+	streamShutdown, cancelStreams := context.WithCancel(context.Background())
+	client := &Client{streamShutdown: streamShutdown, cancelStreams: cancelStreams}
 	transport := newHTTPTransport(client)
 	client.transport = transport
+	streamCtx, cleanupStream := client.streamContext(context.Background())
 	transport.activeStreams.Add(1)
+	go func() {
+		defer transport.activeStreams.Done()
+		defer cleanupStream()
+		<-streamCtx.Done()
+	}()
 
 	closed := make(chan error)
 	go func() {
@@ -46,17 +53,10 @@ func TestHTTPClientCloseWaitsForActiveStream(t *testing.T) {
 	select {
 	case err := <-closed:
 		require.NoError(t, err)
-		require.FailNow(t, "Close returned before the active HTTP stream finished")
-	case <-time.After(25 * time.Millisecond):
-	}
-
-	transport.activeStreams.Done()
-	select {
-	case err := <-closed:
-		require.NoError(t, err)
 	case <-time.After(time.Second):
-		require.FailNow(t, "Close did not return after the active HTTP stream finished")
+		require.FailNow(t, "Close did not cancel the active HTTP stream")
 	}
+	assert.ErrorIs(t, streamCtx.Err(), context.Canceled)
 }
 
 // TestHTTPSessionForRequestWaitsForRecovery verifies new requests do not reuse a key while its replacement negotiation is running.
@@ -562,9 +562,7 @@ func TestReadStreamResponseReturnsDecryptedGatewayError(t *testing.T) {
 		&http.Response{Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}},
 		&httpSession{sessionKey: sessionKey},
 		completion,
-		make(chan string, 1),
-		make(chan ToolCallDelta, 1),
-		nil,
+		make(chan ChatCompletionChunk, 1),
 		&delivered,
 	)
 
@@ -588,9 +586,7 @@ func TestReadStreamResponseRejectsPrematureEOF(t *testing.T) {
 		&http.Response{Body: io.NopCloser(strings.NewReader("data:{\"usage\":{\"total_tokens\":1}}\n\n"))},
 		&httpSession{},
 		&ChatCompletion{},
-		make(chan string, 1),
-		make(chan ToolCallDelta, 1),
-		nil,
+		make(chan ChatCompletionChunk, 1),
 		&delivered,
 	)
 
@@ -609,9 +605,7 @@ func TestReadStreamResponseAcceptsDoneEvent(t *testing.T) {
 		&http.Response{Body: io.NopCloser(strings.NewReader("data:[DONE]\n\n"))},
 		&httpSession{},
 		&ChatCompletion{},
-		make(chan string, 1),
-		make(chan ToolCallDelta, 1),
-		nil,
+		make(chan ChatCompletionChunk, 1),
 		&delivered,
 	)
 

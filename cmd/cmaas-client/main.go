@@ -104,7 +104,7 @@ func main() {
 		// Streaming mode: read from chunks channel
 		fmt.Print("Assistant: ")
 		for chunk := range completion.Chunks {
-			fmt.Print(chunk)
+			fmt.Print(chunk.Content)
 		}
 		fmt.Println()
 

@@ -175,18 +175,128 @@ func TestAnthropicSyncMapsMatchedStopSequence(t *testing.T) {
 	assert.Equal(t, "STOP", *resp.StopSequence)
 }
 
-func TestAnthropicStreamMapsMatchedStopSequence(t *testing.T) {
-	deltas := make(chan sdk.StreamDelta)
-	close(deltas)
+func TestAnthropicSyncMapsPromptCacheUsage(t *testing.T) {
+	rr := httptest.NewRecorder()
+	(&handler{}).writeResponse(rr, &sdk.ChatCompletion{
+		Content: "cached response",
+		Usage: sdk.TokenUsage{
+			PromptTokens:        306,
+			CompletionTokens:    12,
+			PromptTokensDetails: map[string]interface{}{"cached_tokens": float64(192)},
+		},
+	}, "msg_cache", "request-cache", "served-model", false)
+
+	var resp anthropicResponse
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &resp))
+	assert.Equal(t, 114, resp.Usage.InputTokens)
+	assert.Equal(t, 12, resp.Usage.OutputTokens)
+	assert.Equal(t, 192, resp.Usage.CacheReadInputTokens)
+	assert.Zero(t, resp.Usage.CacheCreationInputTokens)
+}
+
+func TestAnthropicStreamMapsPromptCacheUsage(t *testing.T) {
+	chunks := make(chan sdk.ChatCompletionChunk)
+	close(chunks)
 	rr := httptest.NewRecorder()
 	(&handler{}).writeStream(rr, &sdk.ChatCompletion{
-		Deltas:            deltas,
+		Chunks: chunks,
+		Usage: sdk.TokenUsage{
+			PromptTokens:        306,
+			CompletionTokens:    12,
+			PromptTokensDetails: map[string]interface{}{"cached_tokens": float64(192)},
+		},
+	}, "msg_cache", "request-cache", "served-model", false)
+
+	body := rr.Body.String()
+	assert.Contains(t, body, `"input_tokens":114`)
+	assert.Contains(t, body, `"output_tokens":12`)
+	assert.Contains(t, body, `"cache_read_input_tokens":192`)
+	assert.Contains(t, body, `"cache_creation_input_tokens":0`)
+}
+
+func TestAnthropicCacheReadInputTokens(t *testing.T) {
+	tests := []struct {
+		name    string
+		details map[string]interface{}
+		want    int
+	}{
+		{name: "missing", details: nil, want: 0},
+		{name: "integer", details: map[string]interface{}{"cached_tokens": 7}, want: 7},
+		{name: "json number", details: map[string]interface{}{"cached_tokens": json.Number("8")}, want: 8},
+		{name: "invalid", details: map[string]interface{}{"cached_tokens": "9"}, want: 0},
+		{name: "negative", details: map[string]interface{}{"cached_tokens": -1}, want: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, anthropicCacheReadInputTokens(tt.details))
+		})
+	}
+}
+
+func TestMapAnthropicUsageClampsInvalidCacheBreakdown(t *testing.T) {
+	usage := mapAnthropicUsage(sdk.TokenUsage{
+		PromptTokens:        10,
+		CompletionTokens:    2,
+		PromptTokensDetails: map[string]interface{}{"cached_tokens": 11},
+	})
+
+	assert.Zero(t, usage.InputTokens)
+	assert.Equal(t, 11, usage.CacheReadInputTokens)
+	assert.Equal(t, 2, usage.OutputTokens)
+	assert.Zero(t, usage.CacheCreationInputTokens)
+}
+
+func TestAnthropicStreamMapsMatchedStopSequence(t *testing.T) {
+	chunks := make(chan sdk.ChatCompletionChunk)
+	close(chunks)
+	rr := httptest.NewRecorder()
+	(&handler{}).writeStream(rr, &sdk.ChatCompletion{
+		Chunks:            chunks,
 		FinishReason:      "stop",
 		FinishMatchedStop: json.RawMessage(`"STOP"`),
 	}, "msg_stop", "request-stop", "served-model", false)
 
 	assert.Contains(t, rr.Body.String(), `"stop_reason":"stop_sequence"`)
 	assert.Contains(t, rr.Body.String(), `"stop_sequence":"STOP"`)
+}
+
+// TestAnthropicStreamConvertsUnifiedChunks verifies reasoning, text, and tool fragments retain Anthropic content-block ordering.
+func TestAnthropicStreamConvertsUnifiedChunks(t *testing.T) {
+	chunks := make(chan sdk.ChatCompletionChunk, 4)
+	chunks <- sdk.ChatCompletionChunk{ReasoningContent: "plan"}
+	chunks <- sdk.ChatCompletionChunk{Content: "checking"}
+	chunks <- sdk.ChatCompletionChunk{ToolCalls: []sdk.ToolCallDelta{{
+		Index:     0,
+		ID:        "toolu_1",
+		Name:      "get_weather",
+		Arguments: `{"city":`,
+	}}}
+	chunks <- sdk.ChatCompletionChunk{ToolCalls: []sdk.ToolCallDelta{{
+		Index:     0,
+		Arguments: `"Hangzhou"}`,
+	}}}
+	close(chunks)
+
+	rr := httptest.NewRecorder()
+	(&handler{}).writeStream(rr, &sdk.ChatCompletion{
+		Chunks:       chunks,
+		FinishReason: "tool_calls",
+		Usage:        sdk.TokenUsage{PromptTokens: 2, CompletionTokens: 3, TotalTokens: 5},
+	}, "msg_stream", "request-stream", "served-model", false)
+
+	body := rr.Body.String()
+	assert.Equal(t, 3, strings.Count(body, "event: content_block_start"))
+	assert.Equal(t, 3, strings.Count(body, "event: content_block_stop"))
+	assert.Contains(t, body, `"thinking":"plan","type":"thinking_delta"`)
+	assert.Contains(t, body, `"text":"checking","type":"text_delta"`)
+	assert.Contains(t, body, `"id":"toolu_1","input":{},"name":"get_weather","type":"tool_use"`)
+	assert.Contains(t, body, `"partial_json":"{\"city\":"`)
+	assert.Contains(t, body, `"partial_json":"\"Hangzhou\"}"`)
+	assert.Contains(t, body, `"stop_reason":"tool_use"`)
+	assert.Contains(t, body, `"output_tokens":3`)
+	assert.Contains(t, body, "event: message_stop")
+	assert.Less(t, strings.Index(body, "thinking_delta"), strings.Index(body, "text_delta"))
+	assert.Less(t, strings.Index(body, "text_delta"), strings.Index(body, `"type":"tool_use"`))
 }
 
 func TestAnthropicDoesNotMapMatchedStopTokenIDToSequence(t *testing.T) {

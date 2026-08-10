@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dashscope/dashscope-confidential-maas/pkg/tdx"
 	"github.com/dashscope/dashscope-confidential-maas/pkg/transparency"
 
 	"github.com/patrickmn/go-cache"
@@ -69,6 +70,10 @@ type Client struct {
 	// Chat calls share the read lock and remain concurrent. Close takes the
 	// write lock so request setup cannot race with transport cleanup.
 	closeMu sync.RWMutex
+	// streamShutdown is canceled when Close begins so active streams can release
+	// channel sends and network reads before their transports wait for them.
+	streamShutdown context.Context
+	cancelStreams  context.CancelFunc
 
 	transport clientTransport
 }
@@ -128,6 +133,7 @@ func NewClient(opts *Options) (*Client, error) {
 		return nil, err
 	}
 
+	streamShutdown, cancelStreams := context.WithCancel(context.Background())
 	client := &Client{
 		endpoint:                 endpoint,
 		apiKey:                   opts.APIKey,
@@ -136,9 +142,13 @@ func NewClient(opts *Options) (*Client, error) {
 		reuseSession:             opts.ReuseSession,
 		allowAttestationFallback: opts.AllowAttestationFallback,
 		pubKeyCache:              pubKeyCache,
+		streamShutdown:           streamShutdown,
+		cancelStreams:            cancelStreams,
 		reportWriter:             rw,
 		transparencyServices:     transparencyServices,
-		teeVerifiers:             supportedTEEVerifiers,
+		teeVerifiers: map[string]teeVerifier{
+			"TDX": &tdxVerifier{quoteVerifier: tdx.NewQuoteVerifier("")},
+		},
 	}
 	if httpEndpoint {
 		client.transport = newHTTPTransport(client)
@@ -146,6 +156,20 @@ func NewClient(opts *Options) (*Client, error) {
 		client.transport = newWebSocketTransport(client)
 	}
 	return client, nil
+}
+
+// streamContext links a stream to both its caller and the client lifetime.
+// The returned cleanup must be called when the stream goroutine exits.
+func (c *Client) streamContext(parent context.Context) (context.Context, func()) {
+	streamCtx, cancel := context.WithCancel(parent)
+	if c.streamShutdown == nil {
+		return streamCtx, cancel
+	}
+	stopShutdown := context.AfterFunc(c.streamShutdown, cancel)
+	return streamCtx, func() {
+		stopShutdown()
+		cancel()
+	}
 }
 
 func newTransparencyServices(opts *Options) (map[transparencyServiceID]transparency.TranslogService, error) {
@@ -244,6 +268,10 @@ func cloneMessages(messages []Message) []Message {
 
 // Close closes the client connection.
 func (c *Client) Close() error {
+	if c.cancelStreams != nil {
+		c.cancelStreams()
+	}
+
 	c.closeMu.Lock()
 	defer c.closeMu.Unlock()
 

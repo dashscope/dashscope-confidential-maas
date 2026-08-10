@@ -404,6 +404,14 @@ func (t *httpTransport) performInference(ctx context.Context, session *httpSessi
 }
 
 func (t *httpTransport) performInferenceStream(ctx context.Context, session *httpSession, req *ChatCompletionRequest) (*ChatCompletion, error) {
+	streamCtx, cleanupStream := t.client.streamContext(ctx)
+	streamStarted := false
+	defer func() {
+		if !streamStarted {
+			cleanupStream()
+		}
+	}()
+
 	inferReqSource, err := snapshotHTTPStreamRequest(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to snapshot HTTP stream request: %w", err)
@@ -418,12 +426,12 @@ func (t *httpTransport) performInferenceStream(ctx context.Context, session *htt
 	attemptsUsed := 0
 	for ; attemptsUsed <= httpSessionRecoveryRetries; attemptsUsed++ {
 		var inferReq *DashScopeMessage
-		inferReq, err = buildInferenceRequest(ctx, currentSession.sessionKey, currentSession.sessionKeyID, t.client.model, t.client.route, inferReqSource)
+		inferReq, err = buildInferenceRequest(streamCtx, currentSession.sessionKey, currentSession.sessionKeyID, t.client.model, t.client.route, inferReqSource)
 		if err != nil {
 			return nil, err
 		}
 		debugf("http inference stream request started session_id_hash=%q session_key_id_hash=%q attempt=%d", shortSessionID(currentSession.sessionID), shortSessionID(currentSession.sessionKeyID), attemptsUsed)
-		httpResp, err = postDashScopeHTTPStream(ctx, t.http, t.client.endpoint, t.client.apiKey, currentSession.sessionID, dashScopeGatewayRequestFromMessage(inferReq))
+		httpResp, err = postDashScopeHTTPStream(streamCtx, t.http, t.client.endpoint, t.client.apiKey, currentSession.sessionID, dashScopeGatewayRequestFromMessage(inferReq))
 		if err != nil {
 			err = decryptHTTPGatewayError(err, currentSession.sessionKey)
 		}
@@ -435,7 +443,7 @@ func (t *httpTransport) performInferenceStream(ctx context.Context, session *htt
 		if attemptsUsed == httpSessionRecoveryRetries || !isRecoverableHTTPSessionError(err) {
 			return nil, err
 		}
-		recovered, recoverErr := t.recoverSession(ctx, currentSession, attemptsUsed > 0)
+		recovered, recoverErr := t.recoverSession(streamCtx, currentSession, attemptsUsed > 0)
 		if recoverErr != nil {
 			return nil, recoverErr
 		}
@@ -443,41 +451,31 @@ func (t *httpTransport) performInferenceStream(ctx context.Context, session *htt
 		currentSession = recovered
 	}
 
-	chunks := make(chan string, 10)
-	toolChunks := make(chan ToolCallDelta, 10)
+	chunks := make(chan ChatCompletionChunk, 10)
 	streamDone := make(chan struct{})
 	completion := &ChatCompletion{
 		Chunks:         chunks,
-		ToolCallChunks: toolChunks,
 		RequestID:      dashScopeHTTPGatewayRequestID("", httpResp.Header),
 		Attestation:    currentSession.attestation,
 		streamDone:     streamDone,
 		reportMessages: inferReqSource.Messages,
 	}
-	var deltas chan StreamDelta
-	if inferReqSource.StructuredStream {
-		deltas = make(chan StreamDelta, 10)
-		completion.Deltas = deltas
-	}
 
 	t.activeStreams.Add(1)
 	go func(currentSession *httpSession, httpResp *http.Response, attemptsUsed int) {
 		defer t.activeStreams.Done()
+		defer cleanupStream()
 		defer close(streamDone)
 		defer func() { currentSession.Close() }()
 		defer close(chunks)
-		defer close(toolChunks)
-		if deltas != nil {
-			defer close(deltas)
-		}
 
 		delivered := false
 		for attempt := attemptsUsed; ; attempt++ {
-			retry, err := t.readStreamResponse(ctx, httpResp, currentSession, completion, chunks, toolChunks, deltas, &delivered)
+			retry, err := t.readStreamResponse(streamCtx, httpResp, currentSession, completion, chunks, &delivered)
 			if err != nil {
 				debugf("http inference stream read failed session_id_hash=%q session_key_id_hash=%q request_id=%q attempt=%d delivered=%t recoverable=%t retry=%t error=%v", shortSessionID(currentSession.sessionID), shortSessionID(currentSession.sessionKeyID), completion.RequestID, attempt, delivered, isRecoverableHTTPSessionError(err), retry, err)
 				if retry && attempt < httpSessionRecoveryRetries {
-					recoveredSession, recoverErr := t.recoverSession(ctx, currentSession, attempt > 0)
+					recoveredSession, recoverErr := t.recoverSession(streamCtx, currentSession, attempt > 0)
 					if recoverErr != nil {
 						completion.Error = recoverErr
 						return
@@ -485,13 +483,13 @@ func (t *httpTransport) performInferenceStream(ctx context.Context, session *htt
 					currentSession.Close()
 					currentSession = recoveredSession
 					completion.Attestation = recoveredSession.attestation
-					inferReq, buildErr := buildInferenceRequest(ctx, currentSession.sessionKey, currentSession.sessionKeyID, t.client.model, t.client.route, inferReqSource)
+					inferReq, buildErr := buildInferenceRequest(streamCtx, currentSession.sessionKey, currentSession.sessionKeyID, t.client.model, t.client.route, inferReqSource)
 					if buildErr != nil {
 						completion.Error = buildErr
 						return
 					}
 					debugf("http inference stream retry started session_id_hash=%q session_key_id_hash=%q attempt=%d", shortSessionID(currentSession.sessionID), shortSessionID(currentSession.sessionKeyID), attempt+1)
-					httpResp, buildErr = postDashScopeHTTPStream(ctx, t.http, t.client.endpoint, t.client.apiKey, currentSession.sessionID, dashScopeGatewayRequestFromMessage(inferReq))
+					httpResp, buildErr = postDashScopeHTTPStream(streamCtx, t.http, t.client.endpoint, t.client.apiKey, currentSession.sessionID, dashScopeGatewayRequestFromMessage(inferReq))
 					if buildErr != nil {
 						buildErr = decryptHTTPGatewayError(buildErr, currentSession.sessionKey)
 					}
@@ -515,11 +513,12 @@ func (t *httpTransport) performInferenceStream(ctx context.Context, session *htt
 	}(currentSession, httpResp, attemptsUsed)
 
 	// The stream goroutine now owns and clears the request-local session copy.
+	streamStarted = true
 	currentSession = nil
 	return completion, nil
 }
 
-func (t *httpTransport) readStreamResponse(ctx context.Context, httpResp *http.Response, session *httpSession, completion *ChatCompletion, chunks chan<- string, toolChunks chan<- ToolCallDelta, deltas chan<- StreamDelta, delivered *bool) (bool, error) {
+func (t *httpTransport) readStreamResponse(ctx context.Context, httpResp *http.Response, session *httpSession, completion *ChatCompletion, chunks chan<- ChatCompletionChunk, delivered *bool) (bool, error) {
 	defer httpResp.Body.Close()
 
 	scanner := bufio.NewScanner(httpResp.Body)
@@ -572,7 +571,7 @@ func (t *httpTransport) readStreamResponse(ctx context.Context, httpResp *http.R
 		if requestID != "" {
 			completion.RequestID = requestID
 		}
-		done, messageDelivered, err := handleStreamMessage(ctx, resp, session.sessionKey, completion, chunks, toolChunks, deltas)
+		done, messageDelivered, err := handleStreamMessage(ctx, resp, session.sessionKey, completion, chunks)
 		if messageDelivered {
 			*delivered = true
 		}
@@ -585,7 +584,13 @@ func (t *httpTransport) readStreamResponse(ctx context.Context, httpResp *http.R
 	}
 	if err := scanner.Err(); err != nil {
 		debugf("http inference stream scanner stopped session_id_hash=%q session_key_id_hash=%q request_id=%q context_error=%v error=%v", shortSessionID(session.sessionID), shortSessionID(session.sessionKeyID), completion.RequestID, ctx.Err(), err)
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
 		return false, fmt.Errorf("failed to read HTTP stream response: %w", err)
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
 	}
 	debugf("http inference stream ended unexpectedly session_id_hash=%q session_key_id_hash=%q request_id=%q context_error=%v", shortSessionID(session.sessionID), shortSessionID(session.sessionKeyID), completion.RequestID, ctx.Err())
 	return false, fmt.Errorf("HTTP stream ended before completion: %w", io.ErrUnexpectedEOF)

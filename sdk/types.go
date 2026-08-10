@@ -175,12 +175,11 @@ type FunctionCall struct {
 // ToolCallDelta is a streaming fragment of a tool call. Each fragment is
 // decrypted; consumers accumulate Arguments per Index.
 type ToolCallDelta struct {
-	ChoiceIndex int    `json:"choice_index,omitempty"`
-	Index       int    `json:"index"`
-	ID          string `json:"id,omitempty"`
-	Type        string `json:"type,omitempty"`
-	Name        string `json:"name,omitempty"`
-	Arguments   string `json:"arguments,omitempty"`
+	Index     int    `json:"index"`
+	ID        string `json:"id,omitempty"`
+	Type      string `json:"type,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Arguments string `json:"arguments,omitempty"`
 }
 
 // ChatCompletionRequest represents an OpenAI-compatible chat completion request.
@@ -209,13 +208,12 @@ type ChatCompletionRequest struct {
 	Logprobs            *bool    `json:"logprobs,omitempty"`
 	TopLogprobs         *int     `json:"top_logprobs,omitempty"`
 	// Control parameters
-	N                *int            `json:"n,omitempty"`
-	Seed             *int            `json:"seed,omitempty"`
-	Stop             []string        `json:"stop,omitempty"`
-	StopTokenIDs     []int           `json:"stop_token_ids,omitempty"`
-	ResponseFormat   json.RawMessage `json:"response_format,omitempty"`
-	StreamOptions    *StreamOptions  `json:"stream_options,omitempty"`
-	StructuredStream bool            `json:"-"`
+	N              *int            `json:"n,omitempty"`
+	Seed           *int            `json:"seed,omitempty"`
+	Stop           []string        `json:"stop,omitempty"`
+	StopTokenIDs   []int           `json:"stop_token_ids,omitempty"`
+	ResponseFormat json.RawMessage `json:"response_format,omitempty"`
+	StreamOptions  *StreamOptions  `json:"stream_options,omitempty"`
 
 	// Function calling
 	Tools             []Tool          `json:"tools,omitempty"`
@@ -285,13 +283,16 @@ type InferenceChoice struct {
 	Logprobs     json.RawMessage  `json:"logprobs,omitempty"`
 }
 
-// StreamDelta represents a structured streaming delta returned by the SDK.
-type StreamDelta struct {
+// ChatCompletionChunk represents one decrypted streaming choice update.
+// Index identifies the choice; ToolCalls contains incremental fragments that
+// consumers accumulate by ToolCallDelta.Index.
+type ChatCompletionChunk struct {
 	Index            int             `json:"index,omitempty"`
 	Content          string          `json:"content,omitempty"`
 	ReasoningContent string          `json:"reasoning_content,omitempty"`
 	Reasoning        string          `json:"reasoning,omitempty"`
 	Logprobs         json.RawMessage `json:"logprobs,omitempty"`
+	ToolCalls        []ToolCallDelta `json:"tool_calls,omitempty"`
 }
 
 // ChatCompletionChoice represents one non-streaming completion choice.
@@ -320,17 +321,15 @@ type ChatCompletion struct {
 	Reasoning         string          // Full reasoning field (non-streaming only)
 	Logprobs          json.RawMessage // Full logprobs field (non-streaming only)
 	Choices           []ChatCompletionChoice
-	ToolCalls         []ToolCall           // Full tool calls (non-streaming only)
-	Chunks            <-chan string        // Text chunk channel (streaming only)
-	ToolCallChunks    <-chan ToolCallDelta // Tool-call delta channel (streaming only)
-	Deltas            <-chan StreamDelta   // Structured deltas (streaming only)
-	FinishReason      string               // Final stream finish_reason
-	MatchedStop       json.RawMessage      // Non-streaming matched_stop (string is decrypted)
-	FinishMatchedStop json.RawMessage      // Final stream matched_stop (string is decrypted)
-	FinishLogprobs    json.RawMessage      // Final stream logprobs field
+	ToolCalls         []ToolCall                 // Full tool calls (non-streaming only)
+	Chunks            <-chan ChatCompletionChunk // Decrypted choice updates (streaming only)
+	FinishReason      string                     // Final stream finish_reason
+	MatchedStop       json.RawMessage            // Non-streaming matched_stop (string is decrypted)
+	FinishMatchedStop json.RawMessage            // Final stream matched_stop (string is decrypted)
+	FinishLogprobs    json.RawMessage            // Final stream logprobs field
 	FinishChoices     []ChatCompletionChoice
 	Usage             TokenUsage         // Token usage statistics
-	Error             error              // Error channel for streaming mode
+	Error             error              // Final streaming error; read after Chunks closes
 	RequestID         string             // DashScope HTTP gateway request_id; empty for WebSocket
 	TaskID            string             // DashScope WebSocket task_id; empty for HTTP
 	Attestation       *AttestationResult // Attestation result for this chat

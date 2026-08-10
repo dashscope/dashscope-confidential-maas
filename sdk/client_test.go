@@ -51,6 +51,30 @@ func TestChatRejectsNilRequest(t *testing.T) {
 	assert.Equal(t, "request is required", err.Error())
 }
 
+// TestNewClientOwnsTEEVerifier verifies stateful TEE verifiers are isolated per client.
+func TestNewClientOwnsTEEVerifier(t *testing.T) {
+	options := &Options{
+		Endpoint:                  "https://example.com/api/v1/services",
+		APIKey:                    "test-api-key",
+		Model:                     "test-model",
+		DisableTransparencyReport: true,
+	}
+
+	firstClient, err := NewClient(options)
+	require.NoError(t, err)
+	defer firstClient.Close()
+	secondClient, err := NewClient(options)
+	require.NoError(t, err)
+	defer secondClient.Close()
+
+	firstVerifier, ok := firstClient.teeVerifiers["TDX"].(*tdxVerifier)
+	require.True(t, ok)
+	secondVerifier, ok := secondClient.teeVerifiers["TDX"].(*tdxVerifier)
+	require.True(t, ok)
+	assert.NotSame(t, firstVerifier, secondVerifier)
+	assert.NotSame(t, firstVerifier.quoteVerifier, secondVerifier.quoteVerifier)
+}
+
 // TestPubKeyCacheExpiry verifies cached public keys expire after their configured TTL.
 func TestPubKeyCacheExpiry(t *testing.T) {
 	client := &Client{
@@ -480,8 +504,6 @@ func TestHTTPStreamFailureWritesTransparencyReport(t *testing.T) {
 	require.NoError(t, err)
 	for range completion.Chunks {
 	}
-	for range completion.ToolCallChunks {
-	}
 	<-completion.streamDone
 	require.Error(t, completion.Error)
 	require.NoError(t, client.Close())
@@ -493,6 +515,78 @@ func TestHTTPStreamFailureWritesTransparencyReport(t *testing.T) {
 	require.Len(t, record.Prompt, 1)
 	assert.Equal(t, "stream failure prompt", record.Prompt[0].Content)
 	assert.NotEmpty(t, record.AttestationMaterialID)
+}
+
+// TestHTTPClientCloseUnblocksUnreadStream verifies Client.Close returns even when the caller never consumes streaming chunks.
+func TestHTTPClientCloseUnblocksUnreadStream(t *testing.T) {
+	state := newHTTPRecoveryTestServer(t)
+	streamStarted := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req dashScopeGatewayHTTPRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		switch action, _ := req.Input["action"].(string); action {
+		case "key_negotiation":
+			state.handleKeyNegotiation(w, r, req)
+		case "inference":
+			sessionKey := state.recordInferenceRequest(r, req)
+			encryptedContent, err := encryptContent("chunk", sessionKey)
+			require.NoError(t, err)
+			output, err := json.Marshal(InferenceOutput{Choices: []InferenceChoice{{
+				Delta: &ResponseMessage{Content: encryptedContent},
+			}}})
+			require.NoError(t, err)
+			event := mustMarshalString(t, dashScopeGatewayHTTPResponse{Output: output})
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			require.NoError(t, http.NewResponseController(w).Flush())
+			close(streamStarted)
+			for range 20 {
+				_, err := fmt.Fprintf(w, "data: %s\n\n", event)
+				require.NoError(t, err)
+				require.NoError(t, http.NewResponseController(w).Flush())
+			}
+			<-r.Context().Done()
+		default:
+			require.FailNow(t, "unexpected action", action)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewClient(&Options{
+		Endpoint:                  server.URL + "/api/v1/services",
+		APIKey:                    "test-api-key",
+		Model:                     "test-model",
+		DisableTransparencyReport: true,
+	})
+	require.NoError(t, err)
+	client.addPubKeyCache(state.serverPubKeyPEM, &AttestationResult{VerifiedAt: time.Now()})
+
+	completion, err := client.Chat(context.Background(), &ChatCompletionRequest{
+		Messages: []Message{{Role: "user", Content: "long response"}},
+		Stream:   true,
+	})
+	require.NoError(t, err)
+	select {
+	case <-streamStarted:
+	case <-time.After(time.Second):
+		require.FailNow(t, "HTTP stream did not start")
+	}
+	require.Eventually(t, func() bool {
+		return len(completion.Chunks) == cap(completion.Chunks)
+	}, time.Second, time.Millisecond, "HTTP stream did not block on its unread channel")
+
+	closed := make(chan error, 1)
+	go func() { closed <- client.Close() }()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		require.FailNow(t, "Client.Close blocked on an unread HTTP stream")
+	}
+
+	for range completion.Chunks {
+	}
+	assert.ErrorIs(t, completion.Error, context.Canceled)
 }
 
 // TestHTTPChatRecoversSessionUnavailable verifies non-streaming HTTP inference renegotiates and re-encrypts before replay.
@@ -597,9 +691,7 @@ func TestHTTPChatStreamRecoversBeforeFirstChunk(t *testing.T) {
 
 	var chunks []string
 	for chunk := range completion.Chunks {
-		chunks = append(chunks, chunk)
-	}
-	for range completion.ToolCallChunks {
+		chunks = append(chunks, chunk.Content)
 	}
 
 	require.NoError(t, completion.Error)
@@ -689,9 +781,7 @@ func TestHTTPStreamRecoveryUsesRequestSnapshotAndFinalReportMetadata(t *testing.
 
 	var chunks []string
 	for chunk := range completion.Chunks {
-		chunks = append(chunks, chunk)
-	}
-	for range completion.ToolCallChunks {
+		chunks = append(chunks, chunk.Content)
 	}
 	require.NoError(t, completion.Error)
 	assert.Equal(t, []string{"stream-answer"}, chunks)
@@ -1175,6 +1265,83 @@ func TestWebSocketCloseWaitsForActiveChat(t *testing.T) {
 	}
 }
 
+// TestWebSocketClientCloseUnblocksUnreadStream verifies shutdown closes the socket and releases an unread streaming response.
+func TestWebSocketClientCloseUnblocksUnreadStream(t *testing.T) {
+	for _, reuseSession := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reuseSession=%t", reuseSession), func(t *testing.T) {
+			clientConn, serverConn, cleanup := newTestWSPair(t)
+			defer cleanup()
+
+			requestReceived := make(chan struct{})
+			connectionClosed := make(chan struct{})
+			go func() {
+				_, _, err := serverConn.ReadMessage()
+				if err == nil {
+					close(requestReceived)
+					_, _, _ = serverConn.ReadMessage()
+				}
+				close(connectionClosed)
+			}()
+
+			streamShutdown, cancelStreams := context.WithCancel(context.Background())
+			client := &Client{
+				model:          "test-model",
+				reuseSession:   reuseSession,
+				streamShutdown: streamShutdown,
+				cancelStreams:  cancelStreams,
+			}
+			transport := newWebSocketTransport(client)
+			client.transport = transport
+			session := newWebSocketSession(clientConn, []byte("01234567890123456789012345678901"), nil, "task-unread-stream")
+			transport.current = session
+
+			req := &ChatCompletionRequest{
+				Messages: []Message{{Role: "user", Content: "long response"}},
+				Stream:   true,
+			}
+			var completion *ChatCompletion
+			var err error
+			if reuseSession {
+				completion, err = client.Chat(context.Background(), req)
+			} else {
+				transport.chatMu.Lock()
+				completion, err = transport.performInferenceStream(context.Background(), session, req, func() {
+					transport.finishStreamChat(session, transport.chatMu.Unlock)
+				})
+			}
+			require.NoError(t, err)
+			select {
+			case <-requestReceived:
+			case <-time.After(time.Second):
+				require.FailNow(t, "WebSocket stream request was not sent")
+			}
+
+			closed := make(chan error, 1)
+			go func() { closed <- client.Close() }()
+			select {
+			case err := <-closed:
+				require.NoError(t, err)
+			case <-time.After(time.Second):
+				require.FailNow(t, "Client.Close blocked on an unread WebSocket stream")
+			}
+
+			select {
+			case _, ok := <-completion.Chunks:
+				assert.False(t, ok)
+			default:
+				require.FailNow(t, "stream channel remained open after Client.Close")
+			}
+			assert.ErrorIs(t, completion.Error, context.Canceled)
+			assert.Nil(t, transport.current)
+			select {
+			case <-connectionClosed:
+			case <-time.After(time.Second):
+				require.FailNow(t, "WebSocket connection remained open after Client.Close")
+			}
+		})
+	}
+}
+
 func TestCloseSendsStopForReuseSession(t *testing.T) {
 	sessionKey := []byte("01234567890123456789012345678901")
 	received := make(chan DashScopeMessage, 1)
@@ -1318,8 +1485,6 @@ func TestWebSocketStreamFailureWritesTransparencyReport(t *testing.T) {
 	close(releaseError)
 	for range completion.Chunks {
 	}
-	for range completion.ToolCallChunks {
-	}
 	<-completion.streamDone
 	require.Error(t, completion.Error)
 	require.NoError(t, <-serverErr)
@@ -1419,7 +1584,7 @@ func TestChatStreamHoldsLockUntilChunksClose(t *testing.T) {
 
 	select {
 	case chunk := <-completion.Chunks:
-		assert.Equal(t, "hello", chunk)
+		assert.Equal(t, "hello", chunk.Content)
 	case <-time.After(time.Second):
 		require.FailNow(t, "stream did not return the first chunk")
 	}
@@ -1564,13 +1729,13 @@ func TestChatStreamProcessesToolCallDeltaBeforeFinish(t *testing.T) {
 
 	var gotName string
 	var gotArgs string
-	for chunk := range completion.ToolCallChunks {
-		if chunk.Name != "" {
-			gotName = chunk.Name
+	for chunk := range completion.Chunks {
+		for _, toolCall := range chunk.ToolCalls {
+			if toolCall.Name != "" {
+				gotName = toolCall.Name
+			}
+			gotArgs += toolCall.Arguments
 		}
-		gotArgs += chunk.Arguments
-	}
-	for range completion.Chunks {
 	}
 
 	require.NoError(t, completion.Error)

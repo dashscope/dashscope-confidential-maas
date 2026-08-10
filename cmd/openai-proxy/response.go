@@ -336,13 +336,6 @@ func logprobValue(value interface{}) (float64, bool) {
 	}
 }
 
-func normalizedDeltaReasoningContent(delta sdk.StreamDelta) string {
-	if delta.ReasoningContent != "" {
-		return delta.ReasoningContent
-	}
-	return delta.Reasoning
-}
-
 func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatCompletion, id string, created int64, model string, includeUsage, toolChoiceNone, legacyMode, singleToolOnly bool, topLogprobsLimit *int) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -407,7 +400,7 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 	// subsequent fragments only carry `function_call.arguments` deltas
 	// per the v1 SSE contract.
 	legacyNameEmitted := false
-	emitLegacyFunctionCallDelta := func(d sdk.ToolCallDelta, includeRole bool) {
+	emitLegacyFunctionCallDelta := func(choiceIndex int, d sdk.ToolCallDelta, includeRole bool) {
 		fc := map[string]any{}
 		if d.Name != "" && !legacyNameEmitted {
 			fc["name"] = d.Name
@@ -422,7 +415,7 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 		delta := map[string]any{"function_call": fc}
 		if includeRole {
 			delta["role"] = "assistant"
-			markRoleSent(d.ChoiceIndex)
+			markRoleSent(choiceIndex)
 		}
 		chunk := map[string]any{
 			"id":      id,
@@ -430,7 +423,7 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 			"created": created,
 			"model":   model,
 			"choices": []map[string]any{{
-				"index":         d.ChoiceIndex,
+				"index":         choiceIndex,
 				"delta":         delta,
 				"finish_reason": nil,
 			}},
@@ -445,12 +438,12 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 	toolCallIDsByIndex := map[[2]int]string{}
 
 	// emitToolCallDelta writes a streaming chunk for a tool-call fragment.
-	emitToolCallDelta := func(d sdk.ToolCallDelta, includeRole bool) {
+	emitToolCallDelta := func(choiceIndex int, d sdk.ToolCallDelta, includeRole bool) {
 		if d.Name == "" && d.Arguments == "" {
 			return
 		}
 		tc := map[string]any{"index": d.Index}
-		key := [2]int{d.ChoiceIndex, d.Index}
+		key := [2]int{choiceIndex, d.Index}
 		tcID := d.ID
 		isFirstFragment := false
 		if tcID == "" {
@@ -495,7 +488,7 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 		delta := map[string]any{"tool_calls": []map[string]any{tc}}
 		if includeRole {
 			delta["role"] = "assistant"
-			markRoleSent(d.ChoiceIndex)
+			markRoleSent(choiceIndex)
 		}
 		chunk := map[string]any{
 			"id":      id,
@@ -503,7 +496,7 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 			"created": created,
 			"model":   model,
 			"choices": []map[string]any{{
-				"index":         d.ChoiceIndex,
+				"index":         choiceIndex,
 				"delta":         delta,
 				"finish_reason": nil,
 			}},
@@ -513,64 +506,32 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 		flusher.Flush()
 	}
 
-	// Multiplex content (Deltas or Chunks, mutually exclusive in the SDK)
-	// with tool-call deltas (always on a separate channel). With
-	// StructuredStream=true (req.Stream=true on this proxy) the SDK feeds
-	// completion.Deltas; without it, completion.Chunks. Tool deltas always
-	// arrive on completion.ToolCallChunks.
-	deltas := completion.Deltas
-	chunks := completion.Chunks
-	if deltas != nil {
-		// When the structured channel is in use, the SDK does not feed
-		// completion.Chunks, so don't read from it (would block forever).
-		chunks = nil
-	}
-	toolChunks := completion.ToolCallChunks
 	sawToolCall := false
-	for deltas != nil || chunks != nil || toolChunks != nil {
-		select {
-		case delta, ok := <-deltas:
-			if !ok {
-				deltas = nil
-				continue
-			}
-			logprobsText := strings.TrimSpace(string(delta.Logprobs))
-			if delta.Content == "" && delta.ReasoningContent == "" && delta.Reasoning == "" && (len(delta.Logprobs) == 0 || logprobsText == "" || logprobsText == "null") {
-				continue
-			}
-			writeRoleChunk(delta.Index)
+	chunks := completion.Chunks
+	for chunks != nil {
+		chunk, ok := <-chunks
+		if !ok {
+			break
+		}
+		reasoning := chunk.ReasoningContent
+		if reasoning == "" {
+			reasoning = chunk.Reasoning
+		}
+		logprobsText := strings.TrimSpace(string(chunk.Logprobs))
+		if chunk.Content != "" || reasoning != "" || (len(chunk.Logprobs) > 0 && logprobsText != "" && logprobsText != "null") {
+			writeRoleChunk(chunk.Index)
 			writeChunk(openAIChunk{
 				ID:      id,
 				Object:  "chat.completion.chunk",
 				Created: created,
 				Model:   model,
 				Choices: []openAIChoice{
-					{Index: delta.Index, Delta: streamDelta("", delta.Content, normalizedDeltaReasoningContent(delta)), FinishReason: nil, Logprobs: openAILogprobs(delta.Logprobs, topLogprobsLimit)},
+					{Index: chunk.Index, Delta: streamDelta("", chunk.Content, reasoning), FinishReason: nil, Logprobs: openAILogprobs(chunk.Logprobs, topLogprobsLimit)},
 				},
 			})
-		case text, ok := <-chunks:
-			if !ok {
-				chunks = nil
-				continue
-			}
-			if text == "" {
-				continue
-			}
-			writeRoleChunk(0)
-			writeChunk(openAIChunk{
-				ID:      id,
-				Object:  "chat.completion.chunk",
-				Created: created,
-				Model:   model,
-				Choices: []openAIChoice{
-					{Index: 0, Delta: streamDelta("", text, ""), FinishReason: nil},
-				},
-			})
-		case d, ok := <-toolChunks:
-			if !ok {
-				toolChunks = nil
-				continue
-			}
+		}
+
+		for _, d := range chunk.ToolCalls {
 			if toolChoiceNone {
 				continue // suppress tool calls when tool_choice is "none"
 			}
@@ -579,11 +540,11 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 				continue
 			}
 			sawToolCall = true
-			includeRole := includeRoleForDelta(d.ChoiceIndex)
+			includeRole := includeRoleForDelta(chunk.Index)
 			if legacyMode {
-				emitLegacyFunctionCallDelta(d, includeRole)
+				emitLegacyFunctionCallDelta(chunk.Index, d, includeRole)
 			} else {
-				emitToolCallDelta(d, includeRole)
+				emitToolCallDelta(chunk.Index, d, includeRole)
 			}
 		}
 	}
@@ -735,8 +696,8 @@ func (h *handler) writeCompletionsStream(w http.ResponseWriter, completion *sdk.
 	}
 
 	// Content chunks from SDK (no role chunk for completions API)
-	for text := range completion.Chunks {
-		if text == "" {
+	for chunk := range completion.Chunks {
+		if chunk.Content == "" {
 			continue
 		}
 		contentChunk := openAIChunk{
@@ -745,7 +706,7 @@ func (h *handler) writeCompletionsStream(w http.ResponseWriter, completion *sdk.
 			Created: created,
 			Model:   model,
 			Choices: []openAIChoice{
-				{Index: 0, Text: text, FinishReason: nil},
+				{Index: chunk.Index, Text: chunk.Content, FinishReason: nil},
 			},
 		}
 		writeChunk(contentChunk)

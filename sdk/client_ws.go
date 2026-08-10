@@ -244,6 +244,15 @@ func (t *webSocketTransport) finishStreamChat(session *webSocketSession, finish 
 	}
 
 	if t.client.reuseSession {
+		select {
+		case <-session.done:
+			t.mu.Lock()
+			if t.current == session {
+				t.current = nil
+			}
+			t.mu.Unlock()
+		default:
+		}
 		return
 	}
 
@@ -348,6 +357,14 @@ func (t *webSocketTransport) performInference(ctx context.Context, session *webS
 }
 
 func (t *webSocketTransport) performInferenceStream(ctx context.Context, session *webSocketSession, req *ChatCompletionRequest, finishStreamChat func()) (*ChatCompletion, error) {
+	streamCtx, cleanupStream := t.client.streamContext(ctx)
+	streamStarted := false
+	defer func() {
+		if !streamStarted {
+			cleanupStream()
+		}
+	}()
+
 	inferReqSource := req
 	if req.StreamOptions == nil {
 		reqCopy := *req
@@ -355,7 +372,7 @@ func (t *webSocketTransport) performInferenceStream(ctx context.Context, session
 		inferReqSource = &reqCopy
 	}
 
-	inferReq, err := buildInferenceRequest(ctx, session.sessionKey, "", t.client.model, t.client.route, inferReqSource)
+	inferReq, err := buildInferenceRequest(streamCtx, session.sessionKey, "", t.client.model, t.client.route, inferReqSource)
 	if err != nil {
 		return nil, err
 	}
@@ -369,37 +386,41 @@ func (t *webSocketTransport) performInferenceStream(ctx context.Context, session
 		return nil, err
 	}
 
-	chunks := make(chan string, 10)
-	toolChunks := make(chan ToolCallDelta, 10)
+	chunks := make(chan ChatCompletionChunk, 10)
 	streamDone := make(chan struct{})
 	completion := &ChatCompletion{
 		Chunks:         chunks,
-		ToolCallChunks: toolChunks,
 		TaskID:         session.taskID,
 		Attestation:    session.attestation,
 		streamDone:     streamDone,
 		reportMessages: cloneMessages(inferReqSource.Messages),
 	}
-	var deltas chan StreamDelta
-	if req.StructuredStream {
-		deltas = make(chan StreamDelta, 10)
-		completion.Deltas = deltas
-	}
-
+	stopSessionClose := context.AfterFunc(streamCtx, func() {
+		_ = session.Close()
+	})
 	go func() {
+		defer func() {
+			stopSessionClose()
+			cleanupStream()
+		}()
 		defer close(streamDone)
 		if finishStreamChat != nil {
 			defer finishStreamChat()
 		}
+		defer func() {
+			if streamCtx.Err() != nil {
+				_ = session.Close()
+			}
+		}()
 		defer close(chunks)
-		defer close(toolChunks)
-		if deltas != nil {
-			defer close(deltas)
-		}
 
 		for {
 			var resp DashScopeMessage
 			if err := session.conn.ReadJSON(&resp); err != nil {
+				if streamCtx.Err() != nil {
+					completion.Error = streamCtx.Err()
+					return
+				}
 				if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
 					return
 				}
@@ -411,7 +432,7 @@ func (t *webSocketTransport) performInferenceStream(ctx context.Context, session
 				return
 			}
 
-			done, _, err := handleStreamMessage(ctx, &resp, session.sessionKey, completion, chunks, toolChunks, deltas)
+			done, _, err := handleStreamMessage(streamCtx, &resp, session.sessionKey, completion, chunks)
 			if err != nil {
 				completion.Error = err
 				return
@@ -428,6 +449,7 @@ func (t *webSocketTransport) performInferenceStream(ctx context.Context, session
 		}
 	}()
 
+	streamStarted = true
 	return completion, nil
 }
 

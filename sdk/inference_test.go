@@ -69,11 +69,58 @@ func TestHandleStreamMessageStopsWhenConsumerContextIsCanceled(t *testing.T) {
 		&DashScopeMessage{Payload: DashScopePayload{Output: output}},
 		sessionKey,
 		&ChatCompletion{},
-		make(chan string),
-		make(chan ToolCallDelta),
-		nil,
+		make(chan ChatCompletionChunk),
 	)
 	assert.ErrorIs(t, err, context.Canceled)
+}
+
+// TestHandleStreamMessageEmitsOneChunkWithAllChoiceUpdates verifies text and tool fragments from one backend choice stay together.
+func TestHandleStreamMessageEmitsOneChunkWithAllChoiceUpdates(t *testing.T) {
+	sessionKey := []byte("0123456789abcdef0123456789abcdef")
+	content, err := encryptContent("checking weather", sessionKey)
+	require.NoError(t, err)
+	name, err := encryptContent("get_weather", sessionKey)
+	require.NoError(t, err)
+	arguments, err := encryptContent(`{"city":"Hangzhou"}`, sessionKey)
+	require.NoError(t, err)
+	toolIndex := 3
+	output, err := json.Marshal(InferenceOutput{Choices: []InferenceChoice{{
+		Index: 2,
+		Delta: &ResponseMessage{
+			Content: content,
+			ToolCalls: []ToolCall{{
+				Index: &toolIndex,
+				ID:    "call-1",
+				Type:  "function",
+				Function: FunctionCall{
+					Name:      name,
+					Arguments: arguments,
+				},
+			}},
+		},
+	}}})
+	require.NoError(t, err)
+
+	chunks := make(chan ChatCompletionChunk, 1)
+	done, delivered, err := handleStreamMessage(
+		context.Background(),
+		&DashScopeMessage{Payload: DashScopePayload{Output: output}},
+		sessionKey,
+		&ChatCompletion{},
+		chunks,
+	)
+	require.NoError(t, err)
+	assert.False(t, done)
+	assert.True(t, delivered)
+
+	chunk := <-chunks
+	assert.Equal(t, 2, chunk.Index)
+	assert.Equal(t, "checking weather", chunk.Content)
+	require.Len(t, chunk.ToolCalls, 1)
+	assert.Equal(t, 3, chunk.ToolCalls[0].Index)
+	assert.Equal(t, "call-1", chunk.ToolCalls[0].ID)
+	assert.Equal(t, "get_weather", chunk.ToolCalls[0].Name)
+	assert.JSONEq(t, `{"city":"Hangzhou"}`, chunk.ToolCalls[0].Arguments)
 }
 
 func TestDecryptMatchedStopDecryptsStringsAndPreservesTokenIDs(t *testing.T) {

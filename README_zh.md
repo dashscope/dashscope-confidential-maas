@@ -12,6 +12,8 @@ CMaaS（Confidential Model as a Service，机密推理服务）是一套基于�
 - **安全加固与度量**：依托芯片级硬件隔离与软件加固双重机制，对启动链路及运行时环境实施全链路度量；块存储层面，根分区基于 Merkle Tree 机制保障完整性，数据分区采用一次性密钥加密保障机密性
 - **软硬件透明度**：客户端直接访问 TEE 厂商验证硬件生成的远程证明报告真实性，并检查透明日志服务以确认服务端软件制品的完整性
 
+完整的系统安全架构设计请参考[架构文档](docs/architecture_zh.md)。
+
 ## 如何使用
 
 ### 总览
@@ -65,7 +67,7 @@ bin/cmaas-client \
 
 ### 快速开始（SDK）
 
-`ChatCompletionRequest` 的采样参数（如 `Temperature`、`TopP`、`MaxTokens`）沿用 OpenAI Chat Completion API 的命名习惯，便于上手。SDK 同时支持函数/工具调用（`Tools`、`ToolChoice`、`ParallelToolCalls`）、推理类（reasoning）模型（`ReasoningContent`/`Reasoning` 字段以及 `ThinkingTokenBudget`），以及通过 `Deltas` / `ToolCallChunks` 通道支持结构化流式输出。
+`ChatCompletionRequest` 的采样参数（如 `Temperature`、`TopP`、`MaxTokens`）沿用 OpenAI Chat Completion API 的命名习惯，便于上手。SDK 同时支持函数/工具调用（`Tools`、`ToolChoice`、`ParallelToolCalls`）、推理类（reasoning）模型（`ReasoningContent`/`Reasoning` 字段以及 `ThinkingTokenBudget`），并通过统一的 `Chunks` 流式通道返回文本、推理、logprobs 和工具调用增量。
 
 ```go
 client, _ := sdk.NewClient(&sdk.Options{
@@ -101,16 +103,23 @@ completion, _ := client.Chat(ctx, &sdk.ChatCompletionRequest{
     Temperature: sdk.Float(0.7),
 })
 
-// 边到达边打印流式分片
+// 从统一流式通道中读取并打印文本
 for chunk := range completion.Chunks {
-    fmt.Print(chunk)
+    fmt.Print(chunk.Content)
 }
 fmt.Println() // 流结束后补换行
+if completion.Error != nil {
+    return completion.Error
+}
 
 // 查看远程证明结果
 fmt.Printf("Verified At: %v\n", completion.Attestation.VerifiedAt)
 fmt.Printf("TEE Type: %s\n", completion.Attestation.Bundle.TEEType)
 ```
+
+应持续读取 `Chunks` 直至通道关闭，随后检查 `completion.Error`。如果需要提前停止读取，应取消该请求的 context；`Client.Close()` 会取消该客户端上所有尚未结束的流式请求，并在相关透明审计报告写入完成后返回。
+
+更多用法可参考独立示例：[思考模式](examples/reasoning/main.go)和[工具调用](examples/streaming-tools/main.go)。
 
 #### SDK 配置项
 

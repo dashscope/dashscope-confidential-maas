@@ -1247,8 +1247,8 @@ func TestValidateChatRequestSemanticsAllowsDocumentedIntegerBoundaries(t *testin
 }
 
 func TestWriteStreamSendsSeparateUsageChunk(t *testing.T) {
-	chunks := make(chan string, 1)
-	chunks <- "hello"
+	chunks := make(chan sdk.ChatCompletionChunk, 1)
+	chunks <- sdk.ChatCompletionChunk{Content: "hello"}
 	close(chunks)
 
 	completion := &sdk.ChatCompletion{
@@ -1305,7 +1305,7 @@ func TestWriteStreamSendsSeparateUsageChunk(t *testing.T) {
 }
 
 func TestWriteStreamOmitsUsageChunkWhenNotRequested(t *testing.T) {
-	chunks := make(chan string)
+	chunks := make(chan sdk.ChatCompletionChunk)
 	close(chunks)
 
 	rr := httptest.NewRecorder()
@@ -1345,10 +1345,10 @@ func TestWriteStreamSendsSeparateFinishChunksForMultipleChoices(t *testing.T) {
 	}
 }
 
-func TestWriteStreamUsesStructuredDeltasWithLogprobs(t *testing.T) {
+func TestWriteStreamUsesChunksWithLogprobs(t *testing.T) {
 	limit := 2
-	deltas := make(chan sdk.StreamDelta, 1)
-	deltas <- sdk.StreamDelta{
+	chunks := make(chan sdk.ChatCompletionChunk, 1)
+	chunks <- sdk.ChatCompletionChunk{
 		Content: "hello",
 		Logprobs: json.RawMessage(`{
 			"content": [{
@@ -1362,10 +1362,10 @@ func TestWriteStreamUsesStructuredDeltasWithLogprobs(t *testing.T) {
 			}]
 		}`),
 	}
-	close(deltas)
+	close(chunks)
 
 	completion := &sdk.ChatCompletion{
-		Deltas:         deltas,
+		Chunks:         chunks,
 		FinishReason:   "stop",
 		FinishLogprobs: json.RawMessage(`null`),
 	}
@@ -1393,14 +1393,14 @@ func TestWriteStreamUsesStructuredDeltasWithLogprobs(t *testing.T) {
 	assertChoiceHasNullLogprobs(t, finishChunk, 0)
 }
 
-func TestWriteStreamSkipsEmptyNullLogprobsDeltas(t *testing.T) {
-	deltas := make(chan sdk.StreamDelta, 2)
-	deltas <- sdk.StreamDelta{Logprobs: json.RawMessage(`null`)}
-	deltas <- sdk.StreamDelta{Content: "hello"}
-	close(deltas)
+func TestWriteStreamSkipsEmptyNullLogprobsChunks(t *testing.T) {
+	chunks := make(chan sdk.ChatCompletionChunk, 2)
+	chunks <- sdk.ChatCompletionChunk{Logprobs: json.RawMessage(`null`)}
+	chunks <- sdk.ChatCompletionChunk{Content: "hello"}
+	close(chunks)
 
 	completion := &sdk.ChatCompletion{
-		Deltas:       deltas,
+		Chunks:       chunks,
 		FinishReason: "stop",
 	}
 
@@ -1419,13 +1419,13 @@ func TestWriteStreamSkipsEmptyNullLogprobsDeltas(t *testing.T) {
 }
 
 func TestWriteStreamPreservesBackendToolCallFinishReason(t *testing.T) {
-	toolChunks := make(chan sdk.ToolCallDelta, 1)
-	toolChunks <- sdk.ToolCallDelta{ChoiceIndex: 0, Index: 0, ID: "call_1", Type: "function", Name: "lookup", Arguments: `{"q":"hi"}`}
-	close(toolChunks)
+	chunks := make(chan sdk.ChatCompletionChunk, 1)
+	chunks <- sdk.ChatCompletionChunk{ToolCalls: []sdk.ToolCallDelta{{Index: 0, ID: "call_1", Type: "function", Name: "lookup", Arguments: `{"q":"hi"}`}}}
+	close(chunks)
 
 	completion := &sdk.ChatCompletion{
-		ToolCallChunks: toolChunks,
-		FinishChoices:  []sdk.ChatCompletionChoice{{Index: 0, FinishReason: "stop"}},
+		Chunks:        chunks,
+		FinishChoices: []sdk.ChatCompletionChoice{{Index: 0, FinishReason: "stop"}},
 	}
 
 	rr := httptest.NewRecorder()
@@ -1449,15 +1449,51 @@ func TestWriteStreamPreservesBackendToolCallFinishReason(t *testing.T) {
 	assert.Equal(t, "stop", *finishChunk.Choices[0].FinishReason)
 }
 
+// TestWriteStreamEmitsTextAndToolsFromOneChunk verifies one backend choice update is fully represented in OpenAI SSE output.
+func TestWriteStreamEmitsTextAndToolsFromOneChunk(t *testing.T) {
+	chunks := make(chan sdk.ChatCompletionChunk, 1)
+	chunks <- sdk.ChatCompletionChunk{
+		Index:   0,
+		Content: "checking",
+		ToolCalls: []sdk.ToolCallDelta{{
+			Index:     0,
+			ID:        "call_1",
+			Type:      "function",
+			Name:      "get_weather",
+			Arguments: `{"city":"Hangzhou"}`,
+		}},
+	}
+	close(chunks)
+
+	rr := httptest.NewRecorder()
+	(&handler{}).writeStream(rr, &sdk.ChatCompletion{
+		Chunks:        chunks,
+		FinishChoices: []sdk.ChatCompletionChoice{{Index: 0, FinishReason: "tool_calls"}},
+	}, "chatcmpl-test", 123, "main", false, false, false, false, nil)
+
+	events := streamDataEvents(rr.Body.String())
+	require.Len(t, events, 4)
+	for _, event := range events {
+		var chunk openAIChunk
+		require.NoError(t, json.Unmarshal([]byte(event), &chunk))
+		require.Len(t, chunk.Choices, 1)
+		assert.Equal(t, 0, chunk.Choices[0].Index)
+	}
+	assert.Contains(t, events[1], `"content":"checking"`)
+	assert.Contains(t, events[2], `"tool_calls"`)
+	assert.Contains(t, events[2], `"name":"get_weather"`)
+	assert.Contains(t, events[2], `"arguments":"{\"city\":\"Hangzhou\"}"`)
+}
+
 func TestWriteStreamSkipsEmptyToolCallFragments(t *testing.T) {
-	toolChunks := make(chan sdk.ToolCallDelta, 2)
-	toolChunks <- sdk.ToolCallDelta{ChoiceIndex: 0, Index: 0, ID: "call_1", Type: "function", Name: "lookup", Arguments: `{"q":"hi"}`}
-	toolChunks <- sdk.ToolCallDelta{ChoiceIndex: 0, Index: 0}
-	close(toolChunks)
+	chunks := make(chan sdk.ChatCompletionChunk, 2)
+	chunks <- sdk.ChatCompletionChunk{ToolCalls: []sdk.ToolCallDelta{{Index: 0, ID: "call_1", Type: "function", Name: "lookup", Arguments: `{"q":"hi"}`}}}
+	chunks <- sdk.ChatCompletionChunk{ToolCalls: []sdk.ToolCallDelta{{Index: 0}}}
+	close(chunks)
 
 	completion := &sdk.ChatCompletion{
-		ToolCallChunks: toolChunks,
-		FinishChoices:  []sdk.ChatCompletionChoice{{Index: 0, FinishReason: "tool_calls"}},
+		Chunks:        chunks,
+		FinishChoices: []sdk.ChatCompletionChoice{{Index: 0, FinishReason: "tool_calls"}},
 	}
 
 	rr := httptest.NewRecorder()
@@ -1478,13 +1514,13 @@ func TestWriteStreamSkipsEmptyToolCallFragments(t *testing.T) {
 }
 
 func TestWriteStreamMapsLegacyFunctionCallFinishReason(t *testing.T) {
-	toolChunks := make(chan sdk.ToolCallDelta, 1)
-	toolChunks <- sdk.ToolCallDelta{ChoiceIndex: 0, Index: 0, ID: "call_1", Type: "function", Name: "lookup", Arguments: `{"q":"hi"}`}
-	close(toolChunks)
+	chunks := make(chan sdk.ChatCompletionChunk, 1)
+	chunks <- sdk.ChatCompletionChunk{ToolCalls: []sdk.ToolCallDelta{{Index: 0, ID: "call_1", Type: "function", Name: "lookup", Arguments: `{"q":"hi"}`}}}
+	close(chunks)
 
 	completion := &sdk.ChatCompletion{
-		ToolCallChunks: toolChunks,
-		FinishChoices:  []sdk.ChatCompletionChoice{{Index: 0, FinishReason: "tool_calls"}},
+		Chunks:        chunks,
+		FinishChoices: []sdk.ChatCompletionChoice{{Index: 0, FinishReason: "tool_calls"}},
 	}
 
 	rr := httptest.NewRecorder()
@@ -1509,13 +1545,13 @@ func TestWriteStreamMapsLegacyFunctionCallFinishReason(t *testing.T) {
 }
 
 func TestWriteStreamToolChoiceNoneSuppressesToolFinishReason(t *testing.T) {
-	toolChunks := make(chan sdk.ToolCallDelta, 1)
-	toolChunks <- sdk.ToolCallDelta{ChoiceIndex: 0, Index: 0, ID: "call_1", Type: "function", Name: "lookup", Arguments: `{"q":"hi"}`}
-	close(toolChunks)
+	chunks := make(chan sdk.ChatCompletionChunk, 1)
+	chunks <- sdk.ChatCompletionChunk{ToolCalls: []sdk.ToolCallDelta{{Index: 0, ID: "call_1", Type: "function", Name: "lookup", Arguments: `{"q":"hi"}`}}}
+	close(chunks)
 
 	completion := &sdk.ChatCompletion{
-		ToolCallChunks: toolChunks,
-		FinishChoices:  []sdk.ChatCompletionChoice{{Index: 0, FinishReason: "tool_calls"}},
+		Chunks:        chunks,
+		FinishChoices: []sdk.ChatCompletionChoice{{Index: 0, FinishReason: "tool_calls"}},
 	}
 
 	rr := httptest.NewRecorder()
@@ -1532,14 +1568,14 @@ func TestWriteStreamToolChoiceNoneSuppressesToolFinishReason(t *testing.T) {
 }
 
 func TestWriteStreamPreservesChoiceIndexes(t *testing.T) {
-	deltas := make(chan sdk.StreamDelta, 3)
-	deltas <- sdk.StreamDelta{Index: 0, Content: "hello"}
-	deltas <- sdk.StreamDelta{Index: 1, Content: "hi"}
-	deltas <- sdk.StreamDelta{Index: 2, Content: "hey"}
-	close(deltas)
+	chunks := make(chan sdk.ChatCompletionChunk, 3)
+	chunks <- sdk.ChatCompletionChunk{Index: 0, Content: "hello"}
+	chunks <- sdk.ChatCompletionChunk{Index: 1, Content: "hi"}
+	chunks <- sdk.ChatCompletionChunk{Index: 2, Content: "hey"}
+	close(chunks)
 
 	completion := &sdk.ChatCompletion{
-		Deltas: deltas,
+		Chunks: chunks,
 		FinishChoices: []sdk.ChatCompletionChoice{
 			{Index: 0, FinishReason: "stop"},
 			{Index: 1, FinishReason: "stop"},
@@ -1564,12 +1600,12 @@ func TestWriteStreamPreservesChoiceIndexes(t *testing.T) {
 }
 
 func TestWriteStreamErrorBeforeFirstChunkWritesOpenAIError(t *testing.T) {
-	deltas := make(chan sdk.StreamDelta)
-	close(deltas)
+	chunks := make(chan sdk.ChatCompletionChunk)
+	close(chunks)
 
 	completion := &sdk.ChatCompletion{
 		TaskID: "task-err",
-		Deltas: deltas,
+		Chunks: chunks,
 		Error:  &sdk.APIError{StatusCode: 400, Message: "when using `top_logprobs`, `logprobs` must be set to true"},
 	}
 
@@ -1590,13 +1626,13 @@ func TestWriteStreamErrorBeforeFirstChunkWritesOpenAIError(t *testing.T) {
 
 // TestWriteStreamHTTPErrorUsesGatewayRequestID verifies HTTP errors never fall back to the SDK task id.
 func TestWriteStreamHTTPErrorUsesGatewayRequestID(t *testing.T) {
-	deltas := make(chan sdk.StreamDelta)
-	close(deltas)
+	chunks := make(chan sdk.ChatCompletionChunk)
+	close(chunks)
 
 	completion := &sdk.ChatCompletion{
 		RequestID: "gateway-request-id",
 		TaskID:    "local-task-id",
-		Deltas:    deltas,
+		Chunks:    chunks,
 		Error:     &sdk.APIError{StatusCode: http.StatusInternalServerError, Message: "backend failed"},
 	}
 
@@ -1611,8 +1647,8 @@ func TestWriteStreamHTTPErrorUsesGatewayRequestID(t *testing.T) {
 
 // TestWriteCompletionsStreamErrorAfterFirstChunkStopsWithoutSuccess verifies legacy completions streams use the same terminal error behavior.
 func TestWriteCompletionsStreamErrorAfterFirstChunkStopsWithoutSuccess(t *testing.T) {
-	chunks := make(chan string, 1)
-	chunks <- "partial"
+	chunks := make(chan sdk.ChatCompletionChunk, 1)
+	chunks <- sdk.ChatCompletionChunk{Content: "partial"}
 	close(chunks)
 	completion := &sdk.ChatCompletion{
 		RequestID: "gateway-request-id",
@@ -1630,13 +1666,13 @@ func TestWriteCompletionsStreamErrorAfterFirstChunkStopsWithoutSuccess(t *testin
 }
 
 func TestWriteStreamErrorAfterFirstChunkUsesOpenAIErrorEvent(t *testing.T) {
-	deltas := make(chan sdk.StreamDelta, 1)
-	deltas <- sdk.StreamDelta{Content: "partial"}
-	close(deltas)
+	chunks := make(chan sdk.ChatCompletionChunk, 1)
+	chunks <- sdk.ChatCompletionChunk{Content: "partial"}
+	close(chunks)
 
 	completion := &sdk.ChatCompletion{
 		RequestID: "gateway-request-id",
-		Deltas:    deltas,
+		Chunks:    chunks,
 		Error: &sdk.APIError{
 			StatusCode: http.StatusTooManyRequests,
 			Code:       "Throttling",

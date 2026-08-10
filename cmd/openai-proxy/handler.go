@@ -263,10 +263,9 @@ func (h *handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		sdkRequestID = ""
 	}
 	sdkReq := &sdk.ChatCompletionRequest{
-		RequestID:        sdkRequestID,
-		Messages:         msgs,
-		Stream:           req.Stream,
-		StructuredStream: req.Stream,
+		RequestID: sdkRequestID,
+		Messages:  msgs,
+		Stream:    req.Stream,
 	}
 	if err := applyChatParameters(&req, sdkReq); err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid request: "+err.Error(), "", "")

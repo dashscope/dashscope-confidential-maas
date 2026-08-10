@@ -14,6 +14,8 @@ The system builds trust through three key dimensions: **Secure Channel** for end
 
 - **Software & Hardware Transparency** Clients can directly verify the authenticity of the hardware-generated remote attestation report with the TEE vendor. Furthermore, they can inspect a public transparency log to confirm the integrity of the server-side software artifacts.
 
+For the complete system security architecture design, see the [architecture document](docs/architecture.md).
+
 ## How to Use
 
 ### Overview
@@ -67,7 +69,7 @@ bin/cmaas-client \
 
 ### Quick Start (SDK)
 
-The `ChatCompletionRequest` sampling parameters (e.g. `Temperature`, `TopP`, `MaxTokens`) follow the naming conventions of the OpenAI Chat Completion API for familiarity. The SDK also supports function/tool calling (`Tools`, `ToolChoice`, `ParallelToolCalls`), reasoning models (`ReasoningContent`/`Reasoning` fields and `ThinkingTokenBudget`), and structured streaming via `Deltas` / `ToolCallChunks` channels.
+The `ChatCompletionRequest` sampling parameters (e.g. `Temperature`, `TopP`, `MaxTokens`) follow the naming conventions of the OpenAI Chat Completion API for familiarity. The SDK also supports function/tool calling (`Tools`, `ToolChoice`, `ParallelToolCalls`), reasoning models (`ReasoningContent`/`Reasoning` fields and `ThinkingTokenBudget`), and text, reasoning, logprobs, and tool-call fragments through the unified `Chunks` streaming channel.
 
 ```go
 client, _ := sdk.NewClient(&sdk.Options{
@@ -103,16 +105,23 @@ completion, _ := client.Chat(ctx, &sdk.ChatCompletionRequest{
     Temperature: sdk.Float(0.7),
 })
 
-// Read and print streaming chunks as they arrive
+// Read and print text from the unified streaming channel
 for chunk := range completion.Chunks {
-    fmt.Print(chunk)
+    fmt.Print(chunk.Content)
 }
 fmt.Println() // Newline after streaming completes
+if completion.Error != nil {
+    return completion.Error
+}
 
 // Inspect attestation result
 fmt.Printf("Verified At: %v\n", completion.Attestation.VerifiedAt)
 fmt.Printf("TEE Type: %s\n", completion.Attestation.Bundle.TEEType)
 ```
+
+Consume `Chunks` until the channel closes, then check `completion.Error`. If you stop reading early, cancel the request context; `Client.Close()` cancels all unfinished streaming requests made by that client and waits for their related transparency audit reports before returning.
+
+See the standalone examples for [reasoning output](examples/reasoning/main.go) and [tool calls](examples/streaming-tools/main.go).
 
 #### SDK Options
 

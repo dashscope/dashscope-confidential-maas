@@ -380,7 +380,7 @@ func completionFromInferenceResponse(output InferenceOutput, usage TokenUsage, s
 	return completion, nil
 }
 
-func handleStreamMessage(ctx context.Context, resp *DashScopeMessage, sessionKey []byte, completion *ChatCompletion, chunks chan<- string, toolChunks chan<- ToolCallDelta, deltas chan<- StreamDelta) (bool, bool, error) {
+func handleStreamMessage(ctx context.Context, resp *DashScopeMessage, sessionKey []byte, completion *ChatCompletion, chunks chan<- ChatCompletionChunk) (bool, bool, error) {
 	if isErrorResponse(resp) {
 		return false, false, responseError(resp, sessionKey)
 	}
@@ -399,65 +399,19 @@ func handleStreamMessage(ctx context.Context, resp *DashScopeMessage, sessionKey
 			continue
 		}
 
-		delta, err := decryptStreamDelta(choice, sessionKey)
+		chunk, err := decryptStreamChunk(choice, sessionKey)
 		if err != nil {
 			return false, delivered, err
 		}
-		hasToolCalls := len(choice.Delta.ToolCalls) > 0
-		if !hasToolCalls && delta.Content == "" && delta.ReasoningContent == "" && delta.Reasoning == "" && (len(delta.Logprobs) == 0 || strings.TrimSpace(string(delta.Logprobs)) == "null") {
+		if len(chunk.ToolCalls) == 0 && chunk.Content == "" && chunk.ReasoningContent == "" && chunk.Reasoning == "" && (len(chunk.Logprobs) == 0 || strings.TrimSpace(string(chunk.Logprobs)) == "null") {
 			continue
 		}
 
-		if deltas != nil {
-			select {
-			case deltas <- delta:
-				delivered = true
-			case <-ctx.Done():
-				return false, delivered, ctx.Err()
-			}
-		} else if delta.Content != "" {
-			select {
-			case chunks <- delta.Content:
-				delivered = true
-			case <-ctx.Done():
-				return false, delivered, ctx.Err()
-			}
-		}
-
-		for i, tc := range choice.Delta.ToolCalls {
-			toolCallIndex := i
-			if tc.Index != nil {
-				toolCallIndex = *tc.Index
-			}
-			tcd := ToolCallDelta{
-				ChoiceIndex: choice.Index,
-				Index:       toolCallIndex,
-				ID:          tc.ID,
-				Type:        tc.Type,
-			}
-			if tc.Function.Name != "" {
-				decrypted, err := decryptContent(tc.Function.Name, sessionKey)
-				if err != nil {
-					return false, delivered, fmt.Errorf("failed to decrypt choice %d tool_call %d name: %w", choice.Index, toolCallIndex, err)
-				}
-				tcd.Name = decrypted
-			}
-			if tc.Function.Arguments != "" {
-				decrypted, err := decryptContent(tc.Function.Arguments, sessionKey)
-				if err != nil {
-					return false, delivered, fmt.Errorf("failed to decrypt choice %d tool_call %d arguments: %w", choice.Index, toolCallIndex, err)
-				}
-				tcd.Arguments = decrypted
-			}
-			if tcd.Name == "" && tcd.Arguments == "" {
-				continue
-			}
-			select {
-			case toolChunks <- tcd:
-				delivered = true
-			case <-ctx.Done():
-				return false, delivered, ctx.Err()
-			}
+		select {
+		case chunks <- chunk:
+			delivered = true
+		case <-ctx.Done():
+			return false, delivered, ctx.Err()
 		}
 	}
 
@@ -535,35 +489,65 @@ func parseInferenceResponse(resp *DashScopeMessage) (InferenceOutput, TokenUsage
 	return output, usage, nil
 }
 
-func decryptStreamDelta(choice InferenceChoice, sessionKey []byte) (StreamDelta, error) {
-	delta := StreamDelta{Index: choice.Index}
+func decryptStreamChunk(choice InferenceChoice, sessionKey []byte) (ChatCompletionChunk, error) {
+	chunk := ChatCompletionChunk{Index: choice.Index}
 	if choice.Delta.Content != "" {
 		content, err := decryptContent(choice.Delta.Content, sessionKey)
 		if err != nil {
-			return delta, fmt.Errorf("failed to decrypt chunk: %w", err)
+			return chunk, fmt.Errorf("failed to decrypt chunk: %w", err)
 		}
-		delta.Content = content
+		chunk.Content = content
 	}
 	if choice.Delta.ReasoningContent != "" {
 		reasoningContent, err := decryptContent(choice.Delta.ReasoningContent, sessionKey)
 		if err != nil {
-			return delta, fmt.Errorf("failed to decrypt reasoning chunk: %w", err)
+			return chunk, fmt.Errorf("failed to decrypt reasoning chunk: %w", err)
 		}
-		delta.ReasoningContent = reasoningContent
+		chunk.ReasoningContent = reasoningContent
 	}
 	if choice.Delta.Reasoning != "" {
 		reasoning, err := decryptContent(choice.Delta.Reasoning, sessionKey)
 		if err != nil {
-			return delta, fmt.Errorf("failed to decrypt reasoning chunk: %w", err)
+			return chunk, fmt.Errorf("failed to decrypt reasoning chunk: %w", err)
 		}
-		delta.Reasoning = reasoning
+		chunk.Reasoning = reasoning
 	}
 	logprobs, err := decryptLogprobs(choice.Logprobs, sessionKey)
 	if err != nil {
-		return delta, fmt.Errorf("failed to decrypt logprobs chunk: %w", err)
+		return chunk, fmt.Errorf("failed to decrypt logprobs chunk: %w", err)
 	}
-	delta.Logprobs = logprobs
-	return delta, nil
+	chunk.Logprobs = logprobs
+
+	for i, tc := range choice.Delta.ToolCalls {
+		toolCallIndex := i
+		if tc.Index != nil {
+			toolCallIndex = *tc.Index
+		}
+		toolCall := ToolCallDelta{
+			Index: toolCallIndex,
+			ID:    tc.ID,
+			Type:  tc.Type,
+		}
+		if tc.Function.Name != "" {
+			name, err := decryptContent(tc.Function.Name, sessionKey)
+			if err != nil {
+				return chunk, fmt.Errorf("failed to decrypt choice %d tool_call %d name: %w", choice.Index, toolCallIndex, err)
+			}
+			toolCall.Name = name
+		}
+		if tc.Function.Arguments != "" {
+			arguments, err := decryptContent(tc.Function.Arguments, sessionKey)
+			if err != nil {
+				return chunk, fmt.Errorf("failed to decrypt choice %d tool_call %d arguments: %w", choice.Index, toolCallIndex, err)
+			}
+			toolCall.Arguments = arguments
+		}
+		if toolCall.Name == "" && toolCall.Arguments == "" {
+			continue
+		}
+		chunk.ToolCalls = append(chunk.ToolCalls, toolCall)
+	}
+	return chunk, nil
 }
 
 func decryptLogprobs(raw json.RawMessage, sessionKey []byte) (json.RawMessage, error) {
