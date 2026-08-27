@@ -65,7 +65,7 @@ func runWithIO(args []string, out io.Writer) error {
 
 func printUsage(out io.Writer) {
 	fmt.Fprintln(out, "Usage:")
-	fmt.Fprintln(out, "  cmaas-audit attestation verify --report file --request-id ID")
+	fmt.Fprintln(out, "  cmaas-audit attestation verify --report file --request-id ID [--pccs-url URL]")
 	fmt.Fprintln(out, "  cmaas-audit transparency-log list --report file --request-id ID")
 	fmt.Fprintln(out, "  cmaas-audit transparency-log verify --report file --request-id ID [--rekor-url URL ...] [--checkpoint-state-dir DIR] [--log-entry-public-key PEM]")
 	fmt.Fprintln(out, "  cmaas-audit release dump (--report file --request-id ID | --manifest manifest.json)")

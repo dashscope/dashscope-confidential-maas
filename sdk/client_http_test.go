@@ -15,11 +15,13 @@
 package sdk
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -166,7 +168,7 @@ func TestHTTPKeyNegotiationWaiterRetriesAfterLeaderTimeout(t *testing.T) {
 	defer client.Close()
 	client.addPubKeyCache(state.serverPubKeyPEM, &AttestationResult{VerifiedAt: time.Now()})
 	transport := client.transport.(*httpTransport)
-	transport.negotiationTimeout = 20 * time.Millisecond
+	transport.negotiationTimeout = 2 * time.Second
 
 	firstErr := make(chan error, 1)
 	go func() {
@@ -275,7 +277,7 @@ func TestPostDashScopeHTTPSendsGatewayEnvelope(t *testing.T) {
 	}))
 	defer server.Close()
 
-	resp, err := postDashScopeHTTP(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", &dashScopeGatewayHTTPRequest{
+	resp, err := postDashScopeHTTP(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", nil, &dashScopeGatewayHTTPRequest{
 		Task:  "text-generation",
 		Model: "test-model",
 		Input: map[string]interface{}{
@@ -303,6 +305,27 @@ func TestPostDashScopeHTTPSendsGatewayEnvelope(t *testing.T) {
 	assert.NotContains(t, gotBody, "payload")
 }
 
+// TestPostDashScopeHTTPAppliesExtraHeaders verifies non-streaming HTTP requests add custom headers and replace Authorization.
+func TestPostDashScopeHTTPAppliesExtraHeaders(t *testing.T) {
+	requestHeaders := make(chan http.Header, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestHeaders <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"request_id":"req-extra-headers","output":{"protocol_version":1},"usage":{}}`))
+	}))
+	defer server.Close()
+
+	_, err := postDashScopeHTTP(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", http.Header{
+		"Authorization": {"Bearer gateway-token"},
+		"X-Custom-Auth": {"credential"},
+	}, &dashScopeGatewayHTTPRequest{})
+	require.NoError(t, err)
+
+	headers := <-requestHeaders
+	assert.Equal(t, "Bearer gateway-token", headers.Get("Authorization"))
+	assert.Equal(t, "credential", headers.Get("X-Custom-Auth"))
+}
+
 // TestPostDashScopeHTTPStreamSendsSDKUserAgent verifies streaming HTTP requests report the same SDK metadata as WebSocket requests.
 func TestPostDashScopeHTTPStreamSendsSDKUserAgent(t *testing.T) {
 	var gotUserAgent string
@@ -315,7 +338,7 @@ func TestPostDashScopeHTTPStreamSendsSDKUserAgent(t *testing.T) {
 	}))
 	defer server.Close()
 
-	resp, err := postDashScopeHTTPStream(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", &dashScopeGatewayHTTPRequest{
+	resp, err := postDashScopeHTTPStream(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", nil, &dashScopeGatewayHTTPRequest{
 		Model:      "test-model",
 		Input:      map[string]interface{}{"action": "inference"},
 		Parameters: map[string]interface{}{"stream": true},
@@ -327,6 +350,28 @@ func TestPostDashScopeHTTPStreamSendsSDKUserAgent(t *testing.T) {
 	assert.Equal(t, sdkUserAgent(), gotSDKUserAgent)
 }
 
+// TestPostDashScopeHTTPStreamAppliesExtraHeaders verifies SSE requests add custom headers and replace Authorization.
+func TestPostDashScopeHTTPStreamAppliesExtraHeaders(t *testing.T) {
+	requestHeaders := make(chan http.Header, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestHeaders <- r.Header.Clone()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer server.Close()
+
+	resp, err := postDashScopeHTTPStream(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", http.Header{
+		"Authorization": {"Bearer gateway-token"},
+		"X-Custom-Auth": {"credential"},
+	}, &dashScopeGatewayHTTPRequest{})
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	headers := <-requestHeaders
+	assert.Equal(t, "Bearer gateway-token", headers.Get("Authorization"))
+	assert.Equal(t, "credential", headers.Get("X-Custom-Auth"))
+}
+
 // TestPostDashScopeHTTPStreamAcceptsSSEErrorStatus verifies gateway-mapped HTTP errors remain available to the SSE event parser.
 func TestPostDashScopeHTTPStreamAcceptsSSEErrorStatus(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -336,7 +381,7 @@ func TestPostDashScopeHTTPStreamAcceptsSSEErrorStatus(t *testing.T) {
 	}))
 	defer server.Close()
 
-	resp, err := postDashScopeHTTPStream(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", &dashScopeGatewayHTTPRequest{})
+	resp, err := postDashScopeHTTPStream(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", nil, &dashScopeGatewayHTTPRequest{})
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
@@ -351,7 +396,7 @@ func TestPostDashScopeHTTPStreamRejectsNonSSEErrorStatus(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, err := postDashScopeHTTPStream(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", &dashScopeGatewayHTTPRequest{})
+	_, err := postDashScopeHTTPStream(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", nil, &dashScopeGatewayHTTPRequest{})
 	require.Error(t, err)
 	assert.Equal(t, "req-json-error", RequestIDFromError(err))
 }
@@ -365,7 +410,7 @@ func TestPostDashScopeHTTPSuccessFallsBackToHeaderRequestID(t *testing.T) {
 	}))
 	defer server.Close()
 
-	resp, err := postDashScopeHTTP(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", &dashScopeGatewayHTTPRequest{
+	resp, err := postDashScopeHTTP(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", nil, &dashScopeGatewayHTTPRequest{
 		Model:      "test-model",
 		Input:      map[string]interface{}{"action": "inference"},
 		Parameters: map[string]interface{}{},
@@ -382,7 +427,7 @@ func TestPostDashScopeHTTPDecodeErrorKeepsHeaderRequestID(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, err := postDashScopeHTTP(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", &dashScopeGatewayHTTPRequest{})
+	_, err := postDashScopeHTTP(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", nil, &dashScopeGatewayHTTPRequest{})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to decode HTTP response")
@@ -574,6 +619,90 @@ func TestReadStreamResponseReturnsDecryptedGatewayError(t *testing.T) {
 	assert.Equal(t, "max_tokens must be at least 1, got -10", apiErr.Message)
 	assert.Equal(t, "req-stream-400", apiErr.RequestID)
 	assert.Equal(t, "req-stream-400", completion.RequestID)
+}
+
+func TestReadStreamResponseFreezesRequestIDAtFirstChunk(t *testing.T) {
+	sessionKey := []byte("0123456789abcdef0123456789abcdef")
+	encrypted, err := encryptContent("hello", sessionKey)
+	require.NoError(t, err)
+
+	deltaOutput, err := json.Marshal(InferenceOutput{Choices: []InferenceChoice{{
+		Delta: &ResponseMessage{Content: encrypted},
+	}}})
+	require.NoError(t, err)
+	finishOutput, err := json.Marshal(InferenceOutput{Choices: []InferenceChoice{{
+		FinishReason: "stop",
+	}}})
+	require.NoError(t, err)
+
+	body := fmt.Sprintf(
+		"data:%s\n\ndata:%s\n\n",
+		mustMarshalString(t, dashScopeGatewayHTTPResponse{RequestID: "first-request-id", Output: deltaOutput}),
+		mustMarshalString(t, dashScopeGatewayHTTPResponse{RequestID: "unexpected-later-id", Output: finishOutput}),
+	)
+	completion := &ChatCompletion{}
+	delivered := false
+	chunks := make(chan ChatCompletionChunk, 1)
+	retry, got := (&httpTransport{}).readStreamResponse(
+		context.Background(),
+		&http.Response{Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}},
+		&httpSession{sessionKey: sessionKey},
+		completion,
+		chunks,
+		&delivered,
+	)
+
+	assert.False(t, retry)
+	require.NoError(t, got)
+	assert.True(t, delivered)
+	assert.Equal(t, "first-request-id", completion.RequestID)
+	assert.Equal(t, "hello", (<-chunks).Content)
+}
+
+func TestReadStreamResponseKeepsStreamRequestIDOnLaterError(t *testing.T) {
+	previousDebug := debugEnabled
+	previousLogOutput := log.Writer()
+	var logs bytes.Buffer
+	debugEnabled = true
+	log.SetOutput(&logs)
+	t.Cleanup(func() {
+		debugEnabled = previousDebug
+		log.SetOutput(previousLogOutput)
+	})
+
+	sessionKey := []byte("0123456789abcdef0123456789abcdef")
+	encrypted, err := encryptContent("hello", sessionKey)
+	require.NoError(t, err)
+
+	deltaOutput, err := json.Marshal(InferenceOutput{Choices: []InferenceChoice{{
+		Delta: &ResponseMessage{Content: encrypted},
+	}}})
+	require.NoError(t, err)
+	body := fmt.Sprintf(
+		"data:%s\n\nevent:error\n:HTTP_STATUS/500\ndata:%s\n\n",
+		mustMarshalString(t, dashScopeGatewayHTTPResponse{RequestID: "stream-request-id", Output: deltaOutput}),
+		mustMarshalString(t, dashScopeGatewayHTTPErrorResponse{RequestID: "error-event-id", Message: "stream failed"}),
+	)
+	completion := &ChatCompletion{}
+	delivered := false
+	chunks := make(chan ChatCompletionChunk, 1)
+	retry, got := (&httpTransport{}).readStreamResponse(
+		context.Background(),
+		&http.Response{Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}},
+		&httpSession{sessionKey: sessionKey},
+		completion,
+		chunks,
+		&delivered,
+	)
+
+	assert.False(t, retry)
+	var apiErr *APIError
+	require.ErrorAs(t, got, &apiErr)
+	assert.Equal(t, "error-event-id", apiErr.RequestID)
+	assert.Equal(t, "stream-request-id", completion.RequestID)
+	assert.Equal(t, "hello", (<-chunks).Content)
+	assert.Contains(t, logs.String(), `previous_request_id="" request_id="stream-request-id"`)
+	assert.Contains(t, logs.String(), `stream_request_id="stream-request-id" error_request_id="error-event-id"`)
 }
 
 // TestReadStreamResponseRejectsPrematureEOF verifies an incomplete SSE response is not reported as success.

@@ -65,7 +65,7 @@ func TestRouteForModel(t *testing.T) {
 	}
 }
 
-// TestHTTPEndpointForRoute verifies DashScope HTTP endpoints are normalized from the model route.
+// TestHTTPEndpointForRoute verifies model routes are appended to valid HTTP endpoint paths.
 func TestHTTPEndpointForRoute(t *testing.T) {
 	textRoute := routeForModel("qwen3-max")
 	multimodalRoute := routeForModel("qwen3.5-plus")
@@ -78,10 +78,10 @@ func TestHTTPEndpointForRoute(t *testing.T) {
 		wantErr  bool
 	}{
 		{
-			name:     "host root is rejected",
+			name:     "host root",
 			endpoint: "https://dashscope.aliyuncs.com",
 			route:    textRoute,
-			wantErr:  true,
+			want:     "https://dashscope.aliyuncs.com/aigc/text-generation/generation",
 		},
 		{
 			name:     "services root",
@@ -90,14 +90,32 @@ func TestHTTPEndpointForRoute(t *testing.T) {
 			want:     "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
 		},
 		{
-			name:     "full service path is rejected",
-			endpoint: "https://dashscope.aliyuncs.com/api/v1/services/aigc/text-generation/generation",
-			route:    multimodalRoute,
+			name:     "custom path",
+			endpoint: "https://example.com/custom/path",
+			route:    textRoute,
+			want:     "https://example.com/custom/path/aigc/text-generation/generation",
+		},
+		{
+			name:     "custom path with trailing slashes and query",
+			endpoint: "https://example.com/custom/path///?gateway=internal",
+			route:    textRoute,
+			want:     "https://example.com/custom/path/aigc/text-generation/generation?gateway=internal",
+		},
+		{
+			name:     "escaped custom path",
+			endpoint: "https://example.com/tenant%2Falpha",
+			route:    textRoute,
+			want:     "https://example.com/tenant%2Falpha/aigc/text-generation/generation",
+		},
+		{
+			name:     "missing host",
+			endpoint: "https:///custom/path",
+			route:    textRoute,
 			wantErr:  true,
 		},
 		{
-			name:     "custom path is rejected",
-			endpoint: "https://example.com/custom/path",
+			name:     "non HTTP scheme",
+			endpoint: "ftp://example.com/custom/path",
 			route:    textRoute,
 			wantErr:  true,
 		},

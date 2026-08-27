@@ -38,10 +38,12 @@ func main() {
 	endpoint := flag.String("endpoint", "", "Model Studio gateway endpoint (required)")
 	model := flag.String("model", "", "Model name (required)")
 	servedModelName := flag.String("served-model-name", "", "Served model name exposed to API clients (defaults to --model)")
-	listen := flag.String("listen", ":8080", "HTTP listen address")
-	workers := flag.Int("workers", 8, "Number of CMaaS clients and sticky backend paths")
+	listen := flag.String("listen", "127.0.0.1:8080", "HTTP listen address (use a non-loopback address explicitly for remote access)")
+	workers := flag.Int("workers", 32, "Number of CMaaS clients and sticky backend paths")
 	maxConcurrency := flag.Int("max-concurrency", 0, "Maximum concurrent HTTP-backend requests (0 = unlimited)")
 	cacheTTL := flag.Duration("cache-ttl", 12*time.Hour, "Public key cache TTL (set 0 to disable)")
+	transparencyReportDir := flag.String("transparency-report-dir", "", "Directory for local transparency reports (default: OS-specific)")
+	noPromptInTransparencyReport := flag.Bool("no-prompt-in-transparency-report", false, "Exclude prompts from local transparency reports")
 	flag.Parse()
 
 	if *endpoint == "" {
@@ -72,11 +74,13 @@ func main() {
 	}
 
 	opts := &sdk.Options{
-		Endpoint:                 *endpoint,
-		APIKey:                   apiKey,
-		Model:                    *model,
-		PubKeyCacheTTL:           ttl,
-		AllowAttestationFallback: allowAttestationFallback,
+		Endpoint:                     *endpoint,
+		APIKey:                       apiKey,
+		Model:                        *model,
+		PubKeyCacheTTL:               ttl,
+		TransparencyReportDir:        *transparencyReportDir,
+		NoPromptInTransparencyReport: *noPromptInTransparencyReport,
+		AllowAttestationFallback:     allowAttestationFallback,
 	}
 
 	log.Printf("Creating pool of %d CMaaS client sessions...", *workers)

@@ -175,7 +175,7 @@ func (t *webSocketTransport) establishSession(ctx context.Context, taskID string
 		taskID = uuid.New().String()
 	}
 
-	conn, err := dialWebSocket(ctx, t.client.endpoint, t.client.apiKey)
+	conn, err := dialWebSocket(ctx, t.client.endpoint, t.client.apiKey, t.client.gatewayExtraHeaders)
 	if err != nil {
 		return err
 	}
@@ -553,9 +553,10 @@ func isConnectionError(err error) bool {
 	return err.Error() == websocketGatewayResponseTimeout
 }
 
-func dialWebSocket(ctx context.Context, endpoint, apiKey string) (*websocket.Conn, error) {
+func dialWebSocket(ctx context.Context, endpoint, apiKey string, extraHeaders http.Header) (*websocket.Conn, error) {
 	headers := http.Header{}
 	headers.Add("Authorization", "Bearer "+apiKey)
+	applyExtraHeaders(headers, extraHeaders)
 
 	dialer := websocket.Dialer{
 		ReadBufferSize:  128 * 1024,

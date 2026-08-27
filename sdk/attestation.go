@@ -35,7 +35,7 @@ type teeVerifier interface {
 
 // supportedTEEVerifiers is the package-level registry of SDK-supported TEE verifiers.
 var supportedTEEVerifiers = map[string]teeVerifier{
-	"TDX": &tdxVerifier{quoteVerifier: tdx.NewQuoteVerifier("")},
+	"TDX": &tdxVerifier{},
 }
 
 // TEEDetailsJSON returns TEE-type-specific key fields as JSON for inspection or logging.
@@ -102,7 +102,11 @@ func (v *tdxVerifier) parseEvidence(evidence json.RawMessage) (*attestation.TdxE
 // verifyQuote performs cryptographic verification using raw quote bytes
 // and validates the report data binds to the expected server public key.
 func (v *tdxVerifier) verifyQuote(parsedQuote *tdx.TdxEcdsaQuote, quoteBytes []byte, expectedServerPubKeyPEM string) (*tdx.VerificationResult, error) {
-	verifyResult, errType := v.quoteVerifier.VerifyQuote(quoteBytes)
+	quoteVerifier := v.quoteVerifier
+	if quoteVerifier == nil {
+		quoteVerifier = tdx.NewQuoteVerifier("")
+	}
+	verifyResult, errType := quoteVerifier.VerifyQuote(quoteBytes)
 	if errType != tdx.SGX_QL_SUCCESS {
 		return nil, fmt.Errorf("quote verification failed: 0x%08x", uint32(errType))
 	}

@@ -193,6 +193,8 @@ func TestSaveTransparencyReportStoresReusableMaterial(t *testing.T) {
 	assert.False(t, rec.AttestationFallbackUsed)
 	assert.NotContains(t, raw, "attestation_fallback_used")
 	assert.NotContains(t, raw, "attestation_fallback_reason")
+	assert.Contains(t, raw, "prompt")
+	assert.Equal(t, []Message{{Role: "user", Content: "hello"}}, rec.Prompt)
 	assert.NotEmpty(t, rec.AttestationMaterialID)
 	assert.Equal(t, "server-public-key", rec.ServerPublicKey)
 	assert.Equal(t, "ephemeral-key-share", rec.EphemeralKeyShare)
@@ -208,6 +210,87 @@ func TestSaveTransparencyReportStoresReusableMaterial(t *testing.T) {
 	require.NotNil(t, material.Transparency)
 	_, ok := material.Transparency.ReleaseManifest.FindMeasurement(transparency.MeasurementTypeCMAASRuntime)
 	assert.True(t, ok)
+}
+
+// TestSaveTransparencyReportOmitsPromptWhenDisabled verifies prompt suppression preserves audit metadata and attestation materials.
+func TestSaveTransparencyReportOmitsPromptWhenDisabled(t *testing.T) {
+	dir := t.TempDir()
+	client, err := NewClient(&Options{
+		Endpoint:                     "https://example.com/api/v1/services",
+		APIKey:                       "test-api-key",
+		Model:                        "model",
+		TransparencyReportDir:        dir,
+		NoPromptInTransparencyReport: true,
+	})
+	require.NoError(t, err)
+	defer client.Close()
+
+	attest := &AttestationResult{
+		VerifiedAt: time.Now(),
+		Bundle: attestation.AttestationBundle{
+			TEEType:         "TDX",
+			ServerPublicKey: "server-public-key",
+			Evidence:        json.RawMessage(`{"quote":"quote"}`),
+		},
+	}
+	err = client.saveTransparencyReport(
+		&ChatCompletionRequest{Messages: []Message{{Role: "user", Content: "secret prompt"}}},
+		&ChatCompletion{TaskID: "req-no-prompt", Attestation: attest},
+		nil,
+	)
+	require.NoError(t, err)
+
+	reportPath := filepath.Join(dir, fmt.Sprintf("reports-%s-%d.jsonl", time.Now().Format("2006-01-02"), os.Getpid()))
+	data, err := os.ReadFile(reportPath)
+	require.NoError(t, err)
+	var record TransparencyAuditRecord
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(string(data))), &record))
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(string(data))), &raw))
+	assert.NotContains(t, raw, "prompt")
+	assert.NotContains(t, string(data), "secret prompt")
+	assert.Equal(t, "req-no-prompt", record.RequestID)
+	assert.Equal(t, "model", record.Model)
+	assert.Equal(t, "success", record.Status)
+	assert.NotEmpty(t, record.AttestationMaterialID)
+
+	materialPath := filepath.Join(dir, AttestationMaterialsDir, record.AttestationMaterialID+".json")
+	_, err = os.Stat(materialPath)
+	assert.NoError(t, err)
+}
+
+// TestSaveTransparencyReportOmitsPromptFromFailuresWhenDisabled verifies failed request reports also exclude prompts.
+func TestSaveTransparencyReportOmitsPromptFromFailuresWhenDisabled(t *testing.T) {
+	dir := t.TempDir()
+	client, err := NewClient(&Options{
+		Endpoint:                     "https://example.com/api/v1/services",
+		APIKey:                       "test-api-key",
+		Model:                        "model",
+		TransparencyReportDir:        dir,
+		NoPromptInTransparencyReport: true,
+	})
+	require.NoError(t, err)
+	defer client.Close()
+
+	err = client.saveTransparencyReport(
+		&ChatCompletionRequest{Messages: []Message{{Role: "user", Content: "failed secret prompt"}}},
+		&ChatCompletion{TaskID: "req-failed-no-prompt"},
+		errors.New("key negotiation failed"),
+	)
+	require.NoError(t, err)
+
+	reportPath := filepath.Join(dir, fmt.Sprintf("reports-%s-%d.jsonl", time.Now().Format("2006-01-02"), os.Getpid()))
+	data, err := os.ReadFile(reportPath)
+	require.NoError(t, err)
+	var record TransparencyAuditRecord
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(string(data))), &record))
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(string(data))), &raw))
+	assert.NotContains(t, raw, "prompt")
+	assert.NotContains(t, string(data), "failed secret prompt")
+	assert.Equal(t, "req-failed-no-prompt", record.RequestID)
+	assert.Equal(t, "failed", record.Status)
+	assert.Equal(t, "key negotiation failed", record.Error)
 }
 
 // TestSaveTransparencyReportMarksAttestationFallback verifies an unverified successful request is explicit in the offline report.

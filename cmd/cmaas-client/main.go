@@ -26,17 +26,16 @@ import (
 	"github.com/dashscope/dashscope-confidential-maas/sdk"
 )
 
+const attestationFallbackEnv = "CMAAS_ALLOW_ATTESTATION_FALLBACK"
+
 func main() {
 	// Command line flags
 	endpoint := flag.String("endpoint", "", "Model Studio gateway endpoint (required)")
 	model := flag.String("model", "", "Model name (required)")
 	prompt := flag.String("prompt", "", "Prompt to send (required)")
 	stream := flag.Bool("stream", false, "Enable streaming")
-	allowAttestationFallback := flag.Bool(
-		"allow-attestation-fallback",
-		false,
-		"Allow key negotiation to continue when attestation verification fails",
-	)
+	transparencyReportDir := flag.String("transparency-report-dir", "", "Directory for local transparency reports (default: OS-specific)")
+	noPromptInTransparencyReport := flag.Bool("no-prompt-in-transparency-report", false, "Exclude prompts from local transparency reports")
 
 	flag.Parse()
 
@@ -63,12 +62,18 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Error: DASHSCOPE_API_KEY environment variable not set")
 		os.Exit(1)
 	}
+	allowAttestationFallback := os.Getenv(attestationFallbackEnv) == "true"
+	if allowAttestationFallback {
+		fmt.Fprintf(os.Stderr, "[SECURITY][WARN] attestation fallback is enabled through %s; inference may continue without a verified TEE\n", attestationFallbackEnv)
+	}
 
 	client, err := sdk.NewClient(&sdk.Options{
-		Endpoint:                 *endpoint,
-		APIKey:                   apiKey,
-		Model:                    *model,
-		AllowAttestationFallback: *allowAttestationFallback,
+		Endpoint:                     *endpoint,
+		APIKey:                       apiKey,
+		Model:                        *model,
+		TransparencyReportDir:        *transparencyReportDir,
+		NoPromptInTransparencyReport: *noPromptInTransparencyReport,
+		AllowAttestationFallback:     allowAttestationFallback,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to create client: %v\n", err)

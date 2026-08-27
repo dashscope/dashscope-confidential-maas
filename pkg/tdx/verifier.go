@@ -28,6 +28,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -56,10 +57,18 @@ type VerificationResult struct {
 	QvResult            QvResultType
 }
 
+var sharedCollateralProviders sync.Map
+
 // NewQuoteVerifier creates a new quote verifier
-func NewQuoteVerifier(dcapServerURL string) *QuoteVerifier {
+func NewQuoteVerifier(pccsURL string) *QuoteVerifier {
+	providerURL := resolvePCCSURL(pccsURL)
+	shared, exists := sharedCollateralProviders.Load(providerURL)
+	if !exists {
+		provider := NewCollateralProvider(providerURL)
+		shared, _ = sharedCollateralProviders.LoadOrStore(providerURL, provider)
+	}
 	return &QuoteVerifier{
-		collateralProvider: NewCollateralProvider(dcapServerURL),
+		collateralProvider: shared.(*CollateralProvider),
 	}
 }
 

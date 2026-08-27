@@ -202,7 +202,7 @@ func (t *httpTransport) performKeyNegotiation(ctx context.Context, sessionID str
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, t.negotiationTimeout)
 	defer cancel()
-	resp, err := postDashScopeHTTP(requestCtx, t.http, t.client.endpoint, t.client.apiKey, sessionID, dashScopeGatewayRequestFromMessage(keyNegReq))
+	resp, err := postDashScopeHTTP(requestCtx, t.http, t.client.endpoint, t.client.apiKey, sessionID, t.client.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(keyNegReq))
 	if err != nil {
 		return nil, nil, "", err
 	}
@@ -382,7 +382,7 @@ func (t *httpTransport) performInference(ctx context.Context, session *httpSessi
 	if err != nil {
 		return nil, err
 	}
-	httpResp, err := postDashScopeHTTP(ctx, t.http, t.client.endpoint, t.client.apiKey, session.sessionID, dashScopeGatewayRequestFromMessage(inferReq))
+	httpResp, err := postDashScopeHTTP(ctx, t.http, t.client.endpoint, t.client.apiKey, session.sessionID, t.client.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(inferReq))
 	if err != nil {
 		return nil, decryptHTTPGatewayError(err, session.sessionKey)
 	}
@@ -431,7 +431,7 @@ func (t *httpTransport) performInferenceStream(ctx context.Context, session *htt
 			return nil, err
 		}
 		debugf("http inference stream request started session_id_hash=%q session_key_id_hash=%q attempt=%d", shortSessionID(currentSession.sessionID), shortSessionID(currentSession.sessionKeyID), attemptsUsed)
-		httpResp, err = postDashScopeHTTPStream(streamCtx, t.http, t.client.endpoint, t.client.apiKey, currentSession.sessionID, dashScopeGatewayRequestFromMessage(inferReq))
+		httpResp, err = postDashScopeHTTPStream(streamCtx, t.http, t.client.endpoint, t.client.apiKey, currentSession.sessionID, t.client.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(inferReq))
 		if err != nil {
 			err = decryptHTTPGatewayError(err, currentSession.sessionKey)
 		}
@@ -489,7 +489,7 @@ func (t *httpTransport) performInferenceStream(ctx context.Context, session *htt
 						return
 					}
 					debugf("http inference stream retry started session_id_hash=%q session_key_id_hash=%q attempt=%d", shortSessionID(currentSession.sessionID), shortSessionID(currentSession.sessionKeyID), attempt+1)
-					httpResp, buildErr = postDashScopeHTTPStream(streamCtx, t.http, t.client.endpoint, t.client.apiKey, currentSession.sessionID, dashScopeGatewayRequestFromMessage(inferReq))
+					httpResp, buildErr = postDashScopeHTTPStream(streamCtx, t.http, t.client.endpoint, t.client.apiKey, currentSession.sessionID, t.client.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(inferReq))
 					if buildErr != nil {
 						buildErr = decryptHTTPGatewayError(buildErr, currentSession.sessionKey)
 					}
@@ -558,17 +558,22 @@ func (t *httpTransport) readStreamResponse(ctx context.Context, httpResp *http.R
 		if eventType == "error" || eventStatusCode >= http.StatusBadRequest {
 			err := dashScopeGatewayHTTPError(eventStatusCode, []byte(data), httpResp.Header)
 			err = decryptHTTPGatewayError(err, session.sessionKey)
-			if apiErr := apiErrorFrom(err); apiErr != nil && apiErr.RequestID != "" {
-				completion.RequestID = apiErr.RequestID
+			errorRequestID := RequestIDFromError(err)
+			if errorRequestID != "" && !*delivered {
+				completion.RequestID = errorRequestID
 			}
-			debugf("http inference stream error event session_id_hash=%q session_key_id_hash=%q request_id=%q status=%d delivered=%t error=%v", shortSessionID(session.sessionID), shortSessionID(session.sessionKeyID), completion.RequestID, eventStatusCode, *delivered, err)
+			debugf("http inference stream error event session_id_hash=%q session_key_id_hash=%q stream_request_id=%q error_request_id=%q status=%d delivered=%t error=%v", shortSessionID(session.sessionID), shortSessionID(session.sessionKeyID), completion.RequestID, errorRequestID, eventStatusCode, *delivered, err)
 			return !*delivered && isRecoverableHTTPSessionError(err), err
 		}
 		resp, requestID, err := dashScopeMessageFromHTTPStreamData([]byte(data))
 		if err != nil {
 			return false, fmt.Errorf("failed to parse HTTP stream event: %w", err)
 		}
-		if requestID != "" {
+		// Keep the ID of the attempt that produced the first chunk.
+		if requestID != "" && !*delivered {
+			if requestID != completion.RequestID {
+				debugf("http inference stream request id updated session_id_hash=%q session_key_id_hash=%q previous_request_id=%q request_id=%q", shortSessionID(session.sessionID), shortSessionID(session.sessionKeyID), completion.RequestID, requestID)
+			}
 			completion.RequestID = requestID
 		}
 		done, messageDelivered, err := handleStreamMessage(ctx, resp, session.sessionKey, completion, chunks)
@@ -651,7 +656,7 @@ func dashScopeMessageFromHTTPStreamData(data []byte) (*DashScopeMessage, string,
 	return dashScopeMessageFromGatewayHTTP(&gatewayResp), gatewayResp.RequestID, nil
 }
 
-func postDashScopeHTTP(ctx context.Context, client *http.Client, endpoint, apiKey, sessionID string, req *dashScopeGatewayHTTPRequest) (*dashScopeGatewayHTTPResponse, error) {
+func postDashScopeHTTP(ctx context.Context, client *http.Client, endpoint, apiKey, sessionID string, extraHeaders http.Header, req *dashScopeGatewayHTTPRequest) (*dashScopeGatewayHTTPResponse, error) {
 	reqBytes, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal HTTP request: %w", err)
@@ -665,6 +670,7 @@ func postDashScopeHTTP(ctx context.Context, client *http.Client, endpoint, apiKe
 	httpReq.Header.Set("User-Agent", sdkUserAgent())
 	httpReq.Header.Set(dashScopeSDKUserAgentHeader, sdkUserAgent())
 	httpReq.Header.Set(dashScopeSessionIDHeader, sessionID)
+	applyExtraHeaders(httpReq.Header, extraHeaders)
 
 	httpResp, err := client.Do(httpReq)
 	if err != nil {
@@ -688,7 +694,7 @@ func postDashScopeHTTP(ctx context.Context, client *http.Client, endpoint, apiKe
 	return &resp, nil
 }
 
-func postDashScopeHTTPStream(ctx context.Context, client *http.Client, endpoint, apiKey, sessionID string, req *dashScopeGatewayHTTPRequest) (*http.Response, error) {
+func postDashScopeHTTPStream(ctx context.Context, client *http.Client, endpoint, apiKey, sessionID string, extraHeaders http.Header, req *dashScopeGatewayHTTPRequest) (*http.Response, error) {
 	reqBytes, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal HTTP stream request: %w", err)
@@ -704,6 +710,7 @@ func postDashScopeHTTPStream(ctx context.Context, client *http.Client, endpoint,
 	httpReq.Header.Set(dashScopeSessionIDHeader, sessionID)
 	httpReq.Header.Set("Accept", "text/event-stream")
 	httpReq.Header.Set("X-DashScope-SSE", "enable")
+	applyExtraHeaders(httpReq.Header, extraHeaders)
 
 	httpResp, err := client.Do(httpReq)
 	if err != nil {

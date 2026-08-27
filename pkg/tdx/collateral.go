@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -27,7 +28,21 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/dashscope/dashscope-confidential-maas/pkg/utils"
+
+	lru "github.com/hashicorp/golang-lru/v2"
 )
+
+const (
+	defaultCollateralCacheTTL = 3 * 24 * time.Hour
+	refreshFailureRetryDelay  = 5 * time.Minute
+	defaultPCCSURL            = "https://sgx-dcap-server.cn-hangzhou.aliyuncs.com/sgx/certification/v4/"
+	pccsURLEnv                = "PCCS_URL"
+	pccsExtraHeadersEnv       = "PCCS_EXTRA_HEADERS"
+)
+
+var qcnlConfigPath = "/etc/sgx_default_qcnl.conf"
 
 // CollateralProviderInterface defines the interface for providing collateral data
 type CollateralProviderInterface interface {
@@ -36,23 +51,28 @@ type CollateralProviderInterface interface {
 
 // CollateralCacheEntry represents a cached collateral entry with metadata
 type CollateralCacheEntry struct {
-	Collateral     *Collateral
-	RetrievedAt    time.Time
-	ExpiresAt      time.Time
-	LastAccessedAt time.Time // For LRU eviction
+	Collateral *Collateral
+	ExpiresAt  time.Time // Next refresh time; cached collateral remains usable after this time
+}
+
+type collateralFetch struct {
+	done       chan struct{}
+	collateral *Collateral
+	err        error
 }
 
 // CollateralProvider provides collateral data for quote verification
 // Integrates DCAP client functionality with caching and retry mechanisms
 type CollateralProvider struct {
-	dcapServerURL string
-	httpClient    *http.Client
-	mutex         sync.RWMutex
+	pccsURL            string
+	httpClient         *http.Client
+	extraHeadersConfig string
+	mutex              sync.RWMutex
+	inflight           map[string]*collateralFetch
 
 	// Caching mechanism
-	cache        map[string]*CollateralCacheEntry // Key: cache key hash
-	cacheTTL     time.Duration                    // Default cache TTL
-	maxCacheSize int                              // Maximum cache entries
+	cache    *lru.Cache[string, *CollateralCacheEntry] // Key: cache key hash
+	cacheTTL time.Duration                             // Default cache TTL
 
 	// Retry mechanism
 	// Reference: Intel DCAP QVL QCNL qcnl_config.h retry_times/retry_delay
@@ -61,16 +81,52 @@ type CollateralProvider struct {
 }
 
 // NewCollateralProvider creates a new CollateralProvider instance
-func NewCollateralProvider(dcapServerURL string) *CollateralProvider {
-	return &CollateralProvider{
-		dcapServerURL: dcapServerURL,
-		httpClient:    &http.Client{Timeout: 30 * time.Second},
-		cache:         make(map[string]*CollateralCacheEntry),
-		cacheTTL:      24 * time.Hour,  // Default 24 hours cache (TCB Info/QE Identity update frequency)
-		maxCacheSize:  100,             // Maximum 100 cached entries (sufficient for most deployments)
-		retryTimes:    3,               // Default 3 retry attempts
-		retryDelay:    1 * time.Second, // Default 1 second between retries
+func NewCollateralProvider(pccsURL string) *CollateralProvider {
+	cache, err := lru.New[string, *CollateralCacheEntry](100)
+	if err != nil {
+		panic(fmt.Sprintf("failed to create collateral cache: %v", err))
 	}
+
+	return &CollateralProvider{
+		pccsURL:            resolvePCCSURL(pccsURL),
+		httpClient:         &http.Client{Timeout: 30 * time.Second},
+		extraHeadersConfig: os.Getenv(pccsExtraHeadersEnv),
+		cache:              cache,
+		inflight:           make(map[string]*collateralFetch),
+		cacheTTL:           defaultCollateralCacheTTL,
+		retryTimes:         2, // Default 2 retry attempts
+		retryDelay:         500 * time.Millisecond,
+	}
+}
+
+func resolvePCCSURL(configuredURL string) string {
+	configuredURL = strings.TrimSpace(configuredURL)
+	if configuredURL == "" {
+		configuredURL = strings.TrimSpace(os.Getenv(pccsURLEnv))
+	}
+	if configuredURL == "" {
+		qcnlConf, err := os.Open(qcnlConfigPath)
+		if err == nil {
+			defer qcnlConf.Close()
+			scanner := bufio.NewScanner(qcnlConf)
+			for scanner.Scan() {
+				line := strings.TrimSpace(scanner.Text())
+				if strings.HasPrefix(line, "PCCS_URL=") {
+					configuredURL = strings.TrimSpace(strings.TrimPrefix(line, "PCCS_URL="))
+					break
+				}
+			}
+		}
+	}
+	if configuredURL == "" {
+		return defaultPCCSURL
+	}
+
+	baseURL := strings.TrimRight(configuredURL, "/")
+	if strings.HasSuffix(baseURL, "/sgx/certification/v4") {
+		return baseURL + "/"
+	}
+	return baseURL + "/sgx/certification/v4/"
 }
 
 // SetRetryPolicy sets the retry policy for HTTP requests
@@ -92,12 +148,17 @@ func (cp *CollateralProvider) SetCacheTTL(ttl time.Duration) {
 func (cp *CollateralProvider) SetMaxCacheSize(maxSize int) {
 	cp.mutex.Lock()
 	defer cp.mutex.Unlock()
-	cp.maxCacheSize = maxSize
+	cp.cache.Resize(maxSize)
 }
 
 // httpGetWithRetry performs HTTP GET request with retry mechanism
 // Retries on network errors and 5xx server errors
 func (cp *CollateralProvider) httpGetWithRetry(url string) (*http.Response, error) {
+	extraHeaders, err := utils.ParseExtraHeaders(cp.extraHeadersConfig)
+	if err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", pccsExtraHeadersEnv, err)
+	}
+
 	var lastErr error
 	var lastResp *http.Response
 
@@ -114,7 +175,16 @@ func (cp *CollateralProvider) httpGetWithRetry(url string) (*http.Response, erro
 			time.Sleep(retryDelay)
 		}
 
-		resp, err := cp.httpClient.Get(url)
+		req, err := http.NewRequest(http.MethodGet, url, nil)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create PCCS request: %w", err)
+		}
+		for name, values := range extraHeaders {
+			for _, value := range values {
+				req.Header.Add(name, value)
+			}
+		}
+		resp, err := cp.httpClient.Do(req)
 		if err != nil {
 			// Network error - store and retry
 			lastErr = err
@@ -157,9 +227,9 @@ func (cp *CollateralProvider) httpGetWithRetry(url string) (*http.Response, erro
 	return nil, fmt.Errorf("HTTP request failed after %d retries: %w", retryTimes, lastErr)
 }
 
-// generateCacheKey generates a cache key for collateral based on FMSPC and TEE type
+// generateCacheKey generates a cache key for collateral based on FMSPC, TEE type, and PCK CA.
 // Unlike QVL QCNL which caches each HTTP request independently (sha256(URL)),
-// we cache the entire collateral bundle per FMSPC+TEEType combination.
+// we cache the entire collateral bundle per FMSPC+TEEType+PCK CA combination.
 // This is more suitable for our use case where a complete collateral set is always needed together.
 // Reference: QVL QCNL certification_provider.cpp:114,191 uses sha256(URL) per request
 func (cp *CollateralProvider) generateCacheKey(quote *TdxEcdsaQuote) (string, error) {
@@ -175,102 +245,20 @@ func (cp *CollateralProvider) generateCacheKey(quote *TdxEcdsaQuote) (string, er
 		return "", fmt.Errorf("failed to extract FMSPC: %w", err)
 	}
 
-	fmspcHex := hex.EncodeToString(fmspc)
-
-	// Generate cache key based on FMSPC and TEE type only
-	// All quotes from the same platform (same FMSPC) share the same collateral (TCB Info, QE Identity, CRLs)
-	// Individual PCK certificates differ per machine but reference the same platform collateral
-	keyStr := fmt.Sprintf("fmspc:%s|tee:%d", fmspcHex, quote.Header.TeeType)
+	keyStr := fmt.Sprintf("fmspc:%s|tee:%d|issuer:%s", hex.EncodeToString(fmspc), quote.Header.TeeType, certChain.PCKCert.Issuer.CommonName)
 
 	return keyStr, nil
 }
 
-// getCachedCollateral retrieves collateral from cache if valid
-// Updates LastAccessedAt for LRU tracking
-func (cp *CollateralProvider) getCachedCollateral(cacheKey string) *Collateral {
-	cp.mutex.Lock() // Upgrade to write lock to update LastAccessedAt
-	defer cp.mutex.Unlock()
-
-	entry, exists := cp.cache[cacheKey]
-	if !exists {
-		return nil
-	}
-
-	// Check if cache entry is still valid
-	if time.Now().After(entry.ExpiresAt) {
-		// Entry expired, will be cleaned up later
-		return nil
-	}
-
-	// Update last accessed time for LRU
-	entry.LastAccessedAt = time.Now()
-
-	return entry.Collateral
-}
-
-// setCachedCollateral stores collateral in cache with configured TTL
+// setCachedCollateral stores collateral in cache. The caller must hold cp.mutex.
 func (cp *CollateralProvider) setCachedCollateral(cacheKey string, collateral *Collateral) {
-	cp.mutex.Lock()
-	defer cp.mutex.Unlock()
-
-	// If cache is at max size, evict using LRU
-	if len(cp.cache) >= cp.maxCacheSize {
-		// First try to clean up expired entries
-		cp.cleanupExpiredEntries()
-
-		// If still at max after cleanup, evict LRU entry
-		if len(cp.cache) >= cp.maxCacheSize {
-			cp.evictLRU()
-		}
-	}
-
-	// Set expiration time based on configured cache TTL
+	// ExpiresAt is a refresh deadline, not a hard usability deadline.
 	now := time.Now()
-	expiresAt := now.Add(cp.cacheTTL)
 
-	// Store in cache with initial access time
-	cp.cache[cacheKey] = &CollateralCacheEntry{
-		Collateral:     collateral,
-		RetrievedAt:    collateral.RetrievedAt,
-		ExpiresAt:      expiresAt,
-		LastAccessedAt: now,
-	}
-}
-
-// cleanupExpiredEntries removes expired cache entries (caller must hold write lock)
-func (cp *CollateralProvider) cleanupExpiredEntries() {
-	now := time.Now()
-	for key, entry := range cp.cache {
-		if now.After(entry.ExpiresAt) {
-			delete(cp.cache, key)
-		}
-	}
-}
-
-// evictLRU removes the least recently used cache entry (caller must hold write lock)
-// Reference: Intel DCAP QVL QCNL local_cache.cpp LRU eviction strategy
-func (cp *CollateralProvider) evictLRU() {
-	if len(cp.cache) == 0 {
-		return
-	}
-
-	// Find the entry with the oldest LastAccessedAt time
-	var oldestKey string
-	var oldestTime time.Time
-	first := true
-
-	for key, entry := range cp.cache {
-		if first || entry.LastAccessedAt.Before(oldestTime) {
-			oldestKey = key
-			oldestTime = entry.LastAccessedAt
-			first = false
-		}
-	}
-
-	// Remove the LRU entry
-	if oldestKey != "" {
-		delete(cp.cache, oldestKey)
-	}
+	cp.cache.Add(cacheKey, &CollateralCacheEntry{
+		Collateral: collateral,
+		ExpiresAt:  now.Add(cp.cacheTTL),
+	})
 }
 
 // GetCollateral retrieves verification collateral for the given quote
@@ -281,21 +269,69 @@ func (cp *CollateralProvider) GetCollateral(quote *TdxEcdsaQuote) (*Collateral, 
 		return nil, fmt.Errorf("failed to generate cache key: %w", err)
 	}
 
-	// Try to get from cache first
-	if cached := cp.getCachedCollateral(cacheKey); cached != nil {
+	now := time.Now()
+	cp.mutex.Lock()
+	if entry, exists := cp.cache.Get(cacheKey); exists {
+		cached := entry.Collateral
+		if !now.Before(entry.ExpiresAt) {
+			if _, refreshing := cp.inflight[cacheKey]; !refreshing {
+				cp.inflight[cacheKey] = &collateralFetch{done: make(chan struct{})}
+
+				// The refresh outlives this call, so detach the fields it reads from
+				// the caller-owned quote before returning the stale cache entry.
+				refreshQuote := TdxEcdsaQuote{
+					Header:              quote.Header,
+					QeCertificationData: quote.QeCertificationData,
+				}
+				qeReport := quote.QeCertificationData.CertificationData.(*QeReportCertificationData)
+				qeReportCopy := *qeReport
+				qeReportCopy.QeCertificationData = qeReport.QeCertificationData
+				certData := qeReport.QeCertificationData.CertificationData.([]byte)
+				qeReportCopy.QeCertificationData.CertificationData = append([]byte(nil), certData...)
+				refreshQuote.QeCertificationData.CertificationData = &qeReportCopy
+
+				go func() {
+					if _, refreshErr := cp.fetchAndCache(cacheKey, &refreshQuote); refreshErr != nil {
+						log.Printf("[WARN][TDX] collateral refresh failed; cached collateral remains in use")
+					}
+				}()
+			}
+		}
+		cp.mutex.Unlock()
 		return cached, nil
 	}
 
-	// Cache miss - fetch fresh collateral
-	collateral, err := cp.fetchFreshCollateral(quote)
-	if err != nil {
-		return nil, err
+	if currentFetch, fetching := cp.inflight[cacheKey]; fetching {
+		done := currentFetch.done
+		cp.mutex.Unlock()
+		<-done
+		return currentFetch.collateral, currentFetch.err
 	}
 
-	// Store in cache for future use with configured TTL
-	cp.setCachedCollateral(cacheKey, collateral)
+	cp.inflight[cacheKey] = &collateralFetch{done: make(chan struct{})}
+	cp.mutex.Unlock()
+	return cp.fetchAndCache(cacheKey, quote)
+}
 
-	return collateral, nil
+func (cp *CollateralProvider) fetchAndCache(cacheKey string, quote *TdxEcdsaQuote) (*Collateral, error) {
+	collateral, err := cp.fetchFreshCollateral(quote)
+
+	cp.mutex.Lock()
+	currentFetch := cp.inflight[cacheKey]
+	if err == nil {
+		cp.setCachedCollateral(cacheKey, collateral)
+	} else if entry, exists := cp.cache.Peek(cacheKey); exists {
+		entry.ExpiresAt = time.Now().Add(refreshFailureRetryDelay)
+	}
+	if currentFetch != nil {
+		currentFetch.collateral = collateral
+		currentFetch.err = err
+		delete(cp.inflight, cacheKey)
+		close(currentFetch.done)
+	}
+	cp.mutex.Unlock()
+
+	return collateral, err
 }
 
 // fetchFreshCollateral retrieves fresh collateral from PCCS server
@@ -349,7 +385,7 @@ func (cp *CollateralProvider) fetchFreshCollateral(quote *TdxEcdsaQuote) (*Colla
 	collateral.PckCrlIssuerChain = []byte(pckCrlChain)
 
 	// Get Root CA CRL
-	rootCaCrl, err := cp.getRootCaCrl()
+	rootCaCrl, err := cp.getRootCaCrl(pckCrlChain)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get root CA CRL: %w", err)
 	}
@@ -374,32 +410,10 @@ func (cp *CollateralProvider) fetchFreshCollateral(quote *TdxEcdsaQuote) (*Colla
 	return collateral, nil
 }
 
-// getPccsURL gets the PCCS URL from configuration or uses the provided URL
-func (cp *CollateralProvider) getPccsURL() string {
-	if cp.dcapServerURL != "" {
-		return cp.dcapServerURL + "/sgx/certification/v4/"
-	}
-
-	// Try to read from SGX default QCNL config file
-	qcnlConf, err := os.Open("/etc/sgx_default_qcnl.conf")
-	if err == nil {
-		defer qcnlConf.Close()
-		scanner := bufio.NewScanner(qcnlConf)
-		for scanner.Scan() {
-			if strings.HasPrefix(scanner.Text(), "PCCS_URL=") {
-				return strings.TrimPrefix(scanner.Text(), "PCCS_URL=")
-			}
-		}
-	}
-
-	// Default PCCS URL
-	return "https://sgx-dcap-server.cn-hangzhou.aliyuncs.com/sgx/certification/v4/"
-}
-
 // getPckCrl fetches PCK CRL from PCCS server
 func (cp *CollateralProvider) getPckCrl(ca []byte) (string, string, error) {
 
-	requestURL := cp.getPccsURL() + fmt.Sprintf("pckcrl?ca=%s", strings.TrimRight(string(ca), "\x00"))
+	requestURL := cp.pccsURL + fmt.Sprintf("pckcrl?ca=%s", strings.TrimRight(string(ca), "\x00"))
 
 	resp, err := cp.httpGetWithRetry(requestURL)
 	if err != nil {
@@ -429,10 +443,24 @@ func (cp *CollateralProvider) getPckCrl(ca []byte) (string, string, error) {
 	return string(body), chain, nil
 }
 
-// getRootCaCrl fetches Root CA CRL from PCCS server
-
-func (cp *CollateralProvider) getRootCaCrl() (string, error) {
-	requestURL := cp.getPccsURL() + "rootcacrl"
+// getRootCaCrl fetches the Root CA CRL from the configured collateral service.
+func (cp *CollateralProvider) getRootCaCrl(pckCrlIssuerChain string) (string, error) {
+	baseURL := cp.pccsURL
+	requestURL := baseURL + "rootcacrl"
+	if parsedURL, err := url.Parse(baseURL); err == nil && strings.EqualFold(parsedURL.Hostname(), "api.trustedservices.intel.com") {
+		issuerChain, err := ParseCertChain([]byte(pckCrlIssuerChain))
+		if err != nil {
+			return "", fmt.Errorf("failed to parse PCK CRL issuer chain: %w", err)
+		}
+		if issuerChain.RootCA == nil || len(issuerChain.RootCA.CRLDistributionPoints) == 0 {
+			return "", fmt.Errorf("root CA certificate has no CRL distribution point")
+		}
+		crlURL, err := url.Parse(issuerChain.RootCA.CRLDistributionPoints[0])
+		if err != nil || !strings.EqualFold(crlURL.Scheme, "https") || crlURL.Host == "" {
+			return "", fmt.Errorf("root CA certificate has invalid CRL distribution point")
+		}
+		requestURL = crlURL.String()
+	}
 	resp, err := cp.httpGetWithRetry(requestURL)
 	if err != nil {
 		return "", fmt.Errorf("failed to fetch root CA CRL: %w", err)
@@ -440,7 +468,7 @@ func (cp *CollateralProvider) getRootCaCrl() (string, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("PCCS server returned status %d for root CA CRL", resp.StatusCode)
+		return "", fmt.Errorf("collateral server returned status %d for root CA CRL", resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(resp.Body)
@@ -453,7 +481,7 @@ func (cp *CollateralProvider) getRootCaCrl() (string, error) {
 
 // getTcbInfo fetches TCB info from PCCS server
 func (cp *CollateralProvider) getTcbInfo(fmspc []byte, teeType uint32) (string, string, error) {
-	baseURL := cp.getPccsURL()
+	baseURL := cp.pccsURL
 
 	// Determine sub URL and cert chain header name based on TEE type
 	var subURL, certChainName string
@@ -499,7 +527,7 @@ func (cp *CollateralProvider) getTcbInfo(fmspc []byte, teeType uint32) (string, 
 
 // getQeIdentity fetches QE identity from PCCS server
 func (cp *CollateralProvider) getQeIdentity(teeType uint32) (string, string, error) {
-	baseURL := cp.getPccsURL()
+	baseURL := cp.pccsURL
 
 	// Determine sub URL based on TEE type
 	var subURL string
@@ -543,7 +571,7 @@ func (cp *CollateralProvider) getQeIdentity(teeType uint32) (string, string, err
 
 // getQcnlVersion extracts the QCNL version from PCCS server URL
 func (cp *CollateralProvider) getQcnlVersion() (uint, error) {
-	url := cp.getPccsURL()
+	url := cp.pccsURL
 	r := regexp.MustCompile("/v[0-9]+/")
 	ver, err := strconv.Atoi(strings.Trim(r.FindString(url), "/")[1:])
 	return uint(ver), err

@@ -73,7 +73,7 @@ Checks:
 Attestation verify: PASS
 ```
 
-`attestation verify` 会联网获取 TDX Quote 验证所需的 collateral，无法获取时验证失败。设置 `CMAAS_DEBUG=true` 可启用额外的 TDX verifier 诊断信息，且只有精确值 `true` 才会启用。
+`attestation verify` 会联网获取 TDX Quote 验证所需的 collateral，无法获取时验证失败。可通过 `--pccs-url` 显式指定 Intel PCS 或兼容 PCCS；未设置时，SDK 依次从 `PCCS_URL`、`/etc/sgx_default_qcnl.conf` 和默认阿里云 PCCS 中选择服务。设置 `CMAAS_DEBUG=true` 可启用额外的 TDX verifier 诊断信息，且只有精确值 `true` 才会启用。
 
 ## 验证透明日志条目
 

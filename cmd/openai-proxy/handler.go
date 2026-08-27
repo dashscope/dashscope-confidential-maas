@@ -295,14 +295,16 @@ func (h *handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	backendRequestID := completion.TaskID
-	if h.httpBackend {
+	if h.httpBackend && !req.Stream {
 		backendRequestID = completion.RequestID
 	}
 	if backendRequestID != "" {
 		respID = "chatcmpl-" + backendRequestID
 	}
-	if h.httpBackend {
-		log.Printf("[INFO] cmaas request mapped local_request_id=%q id=%s request_id=%s stream=%t", requestID, respID, backendRequestID, req.Stream)
+	if h.httpBackend && req.Stream {
+		log.Printf("[INFO] cmaas stream started local_request_id=%q local_id=%s stream=true", requestID, respID)
+	} else if h.httpBackend {
+		log.Printf("[INFO] cmaas request mapped local_request_id=%q id=%s request_id=%s stream=false", requestID, respID, backendRequestID)
 	} else {
 		log.Printf("[INFO] cmaas request mapped local_request_id=%q id=%s task_id=%s stream=%t", requestID, respID, backendRequestID, req.Stream)
 	}
@@ -321,6 +323,9 @@ func (h *handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	if req.Stream {
 		h.writeStream(w, completion, respID, created, responseModel, includeStreamUsage(req.StreamOptions), toolChoiceNone, legacyMode, singleToolOnly, req.TopLogprobs)
+		if h.httpBackend && completion.RequestID != "" {
+			respID = "chatcmpl-" + completion.RequestID
+		}
 	} else {
 		h.writeResponse(w, completion, respID, created, responseModel, toolChoiceNone, legacyMode, singleToolOnly, req.TopLogprobs)
 	}
@@ -655,14 +660,16 @@ func (h *handler) completions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	backendRequestID := completion.TaskID
-	if h.httpBackend {
+	if h.httpBackend && !req.Stream {
 		backendRequestID = completion.RequestID
 	}
 	if backendRequestID != "" {
 		respID = "cmpl-" + backendRequestID
 	}
-	if h.httpBackend {
-		log.Printf("[INFO] cmaas request mapped local_request_id=%q id=%s request_id=%s stream=%t", requestID, respID, backendRequestID, req.Stream)
+	if h.httpBackend && req.Stream {
+		log.Printf("[INFO] cmaas stream started local_request_id=%q local_id=%s stream=true", requestID, respID)
+	} else if h.httpBackend {
+		log.Printf("[INFO] cmaas request mapped local_request_id=%q id=%s request_id=%s stream=false", requestID, respID, backendRequestID)
 	} else {
 		log.Printf("[INFO] cmaas request mapped local_request_id=%q id=%s task_id=%s stream=%t", requestID, respID, backendRequestID, req.Stream)
 	}
@@ -671,6 +678,9 @@ func (h *handler) completions(w http.ResponseWriter, r *http.Request) {
 
 	if req.Stream {
 		h.writeCompletionsStream(w, completion, respID, created, responseModel)
+		if h.httpBackend && completion.RequestID != "" {
+			respID = "cmpl-" + completion.RequestID
+		}
 	} else {
 		h.writeCompletionsResponse(w, completion, respID, created, responseModel)
 	}

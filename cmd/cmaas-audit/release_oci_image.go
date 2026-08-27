@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"strings"
 
@@ -242,7 +243,9 @@ func readOCIArchiveFile(path string, target string) ([]byte, error) {
 		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
-		name := strings.TrimPrefix(filepath.Clean(hdr.Name), string(filepath.Separator))
+		// Entry names in tar files always use "/" separators;
+		// use the path package to ensure Windows compatibility.
+		name := strings.TrimPrefix(pathpkg.Clean(hdr.Name), "/")
 		if name != target {
 			continue
 		}

@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -25,9 +26,12 @@ import (
 
 	"github.com/dashscope/dashscope-confidential-maas/pkg/tdx"
 	"github.com/dashscope/dashscope-confidential-maas/pkg/transparency"
+	"github.com/dashscope/dashscope-confidential-maas/pkg/utils"
 
 	"github.com/patrickmn/go-cache"
 )
+
+const gatewayExtraHeadersEnv = "CMAAS_GATEWAY_EXTRA_HEADERS"
 
 var debugEnabled = os.Getenv("CMAAS_DEBUG") == "true"
 
@@ -54,18 +58,20 @@ type transparencyServiceID struct {
 
 // Client is the Model Studio CMaaS client for confidential inference.
 type Client struct {
-	endpoint     string
-	apiKey       string
-	model        string
-	route        modelRoute
-	reuseSession bool
+	endpoint            string
+	apiKey              string
+	model               string
+	route               modelRoute
+	reuseSession        bool
+	gatewayExtraHeaders http.Header
 
-	allowAttestationFallback bool
-	reportWriter             *reportWriter
-	reportWG                 sync.WaitGroup
-	transparencyServices     map[transparencyServiceID]transparency.TranslogService
-	teeVerifiers             map[string]teeVerifier
-	pubKeyCache              *cache.Cache
+	allowAttestationFallback     bool
+	noPromptInTransparencyReport bool
+	reportWriter                 *reportWriter
+	reportWG                     sync.WaitGroup
+	transparencyServices         map[transparencyServiceID]transparency.TranslogService
+	teeVerifiers                 map[string]teeVerifier
+	pubKeyCache                  *cache.Cache
 
 	// Chat calls share the read lock and remain concurrent. Close takes the
 	// write lock so request setup cannot race with transport cleanup.
@@ -91,6 +97,24 @@ func NewClient(opts *Options) (*Client, error) {
 	}
 	if opts.Model == "" {
 		return nil, fmt.Errorf("model is required")
+	}
+
+	gatewayExtraHeaders, err := utils.ParseExtraHeaders(os.Getenv(gatewayExtraHeadersEnv))
+	if err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", gatewayExtraHeadersEnv, err)
+	}
+	optionHeaderNames := make(map[string]struct{}, len(opts.GatewayExtraHeaders))
+	for name, values := range opts.GatewayExtraHeaders {
+		canonicalName := http.CanonicalHeaderKey(name)
+		if _, exists := optionHeaderNames[canonicalName]; exists {
+			return nil, fmt.Errorf("invalid GatewayExtraHeaders: duplicate HTTP header name %q", canonicalName)
+		}
+		optionHeaderNames[canonicalName] = struct{}{}
+		gatewayExtraHeaders.Del(canonicalName)
+		gatewayExtraHeaders[canonicalName] = append([]string(nil), values...)
+	}
+	if err := utils.ValidateExtraHeaders(gatewayExtraHeaders); err != nil {
+		return nil, fmt.Errorf("invalid GatewayExtraHeaders: %w", err)
 	}
 
 	httpEndpoint := isHTTPEndpoint(opts.Endpoint)
@@ -135,17 +159,19 @@ func NewClient(opts *Options) (*Client, error) {
 
 	streamShutdown, cancelStreams := context.WithCancel(context.Background())
 	client := &Client{
-		endpoint:                 endpoint,
-		apiKey:                   opts.APIKey,
-		model:                    opts.Model,
-		route:                    route,
-		reuseSession:             opts.ReuseSession,
-		allowAttestationFallback: opts.AllowAttestationFallback,
-		pubKeyCache:              pubKeyCache,
-		streamShutdown:           streamShutdown,
-		cancelStreams:            cancelStreams,
-		reportWriter:             rw,
-		transparencyServices:     transparencyServices,
+		endpoint:                     endpoint,
+		apiKey:                       opts.APIKey,
+		model:                        opts.Model,
+		route:                        route,
+		reuseSession:                 opts.ReuseSession,
+		gatewayExtraHeaders:          gatewayExtraHeaders,
+		allowAttestationFallback:     opts.AllowAttestationFallback,
+		noPromptInTransparencyReport: opts.NoPromptInTransparencyReport,
+		pubKeyCache:                  pubKeyCache,
+		streamShutdown:               streamShutdown,
+		cancelStreams:                cancelStreams,
+		reportWriter:                 rw,
+		transparencyServices:         transparencyServices,
 		teeVerifiers: map[string]teeVerifier{
 			"TDX": &tdxVerifier{quoteVerifier: tdx.NewQuoteVerifier("")},
 		},
@@ -156,6 +182,15 @@ func NewClient(opts *Options) (*Client, error) {
 		client.transport = newWebSocketTransport(client)
 	}
 	return client, nil
+}
+
+func applyExtraHeaders(destination, extra http.Header) {
+	for name, values := range extra {
+		destination.Del(name)
+		for _, value := range values {
+			destination.Add(name, value)
+		}
+	}
 }
 
 // streamContext links a stream to both its caller and the client lifetime.

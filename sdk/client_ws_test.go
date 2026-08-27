@@ -15,6 +15,7 @@
 package sdk
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -136,6 +137,52 @@ func newTestWSPair(t *testing.T) (*websocket.Conn, *websocket.Conn, func()) {
 		server.Close()
 	}
 	return clientConn, serverConn, cleanup
+}
+
+// TestDialWebSocketUsesAPIKeyAuthorization verifies an unset extra-header configuration preserves existing authentication.
+func TestDialWebSocketUsesAPIKeyAuthorization(t *testing.T) {
+	requestHeaders := make(chan http.Header, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestHeaders <- r.Header.Clone()
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err == nil {
+			_ = conn.Close()
+		}
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	conn, err := dialWebSocket(context.Background(), wsURL, "api-key", nil)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	headers := <-requestHeaders
+	assert.Equal(t, "Bearer api-key", headers.Get("Authorization"))
+}
+
+// TestDialWebSocketExtraHeadersOverrideAuthorization verifies custom headers are applied to WebSocket handshakes.
+func TestDialWebSocketExtraHeadersOverrideAuthorization(t *testing.T) {
+	requestHeaders := make(chan http.Header, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestHeaders <- r.Header.Clone()
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err == nil {
+			_ = conn.Close()
+		}
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	conn, err := dialWebSocket(context.Background(), wsURL, "api-key", http.Header{
+		"Authorization": {"Bearer gateway-token"},
+		"X-Custom-Auth": {"credential"},
+	})
+	require.NoError(t, err)
+	defer conn.Close()
+
+	headers := <-requestHeaders
+	assert.Equal(t, "Bearer gateway-token", headers.Get("Authorization"))
+	assert.Equal(t, "credential", headers.Get("X-Custom-Auth"))
 }
 
 func readAllMessages(conn *websocket.Conn) [][]byte {

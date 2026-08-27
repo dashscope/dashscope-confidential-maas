@@ -73,7 +73,7 @@ Checks:
 Attestation verify: PASS
 ```
 
-`attestation verify` retrieves the collateral required to verify the TDX Quote over the network and fails if the collateral cannot be retrieved. Set `CMAAS_DEBUG=true` to enable additional TDX verifier diagnostics; only the exact value `true` enables it.
+`attestation verify` retrieves the collateral required to verify the TDX Quote over the network and fails if the collateral cannot be retrieved. Use `--pccs-url` to select Intel PCS or a compatible PCCS explicitly; when omitted, the SDK selects the service from `PCCS_URL`, `/etc/sgx_default_qcnl.conf`, and the default Alibaba Cloud PCCS. Set `CMAAS_DEBUG=true` to enable additional TDX verifier diagnostics; only the exact value `true` enables it.
 
 ## Verify Transparency Log Entries
 

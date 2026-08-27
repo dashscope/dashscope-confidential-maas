@@ -25,7 +25,6 @@ const (
 	dashScopeTaskTextGeneration       = "text-generation"
 	dashScopeTaskMultimodalGeneration = "multimodal-generation"
 	dashScopeFunctionGeneration       = "generation"
-	dashScopeHTTPServicesPath         = "/api/v1/services"
 )
 
 // modelRoute carries the DashScope routing tuple (task_group / task / function)
@@ -86,13 +85,16 @@ func httpEndpointForRoute(endpoint string, route modelRoute) (string, error) {
 	if err != nil {
 		return "", err
 	}
-
-	routePath := fmt.Sprintf("%s/%s/%s/%s", dashScopeHTTPServicesPath, route.taskGroup, route.task, route.function)
-	currentPath := strings.TrimRight(parsed.Path, "/")
-	if currentPath != dashScopeHTTPServicesPath {
-		return "", fmt.Errorf("HTTP endpoint must be %s root path, got %q", dashScopeHTTPServicesPath, parsed.Path)
+	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return "", fmt.Errorf("HTTP endpoint must be an absolute HTTP(S) URL, got %q", endpoint)
 	}
-	parsed.Path = routePath
-	parsed.RawPath = ""
+
+	basePath := strings.TrimRight(parsed.EscapedPath(), "/")
+	rawPath := fmt.Sprintf("%s/%s/%s/%s", basePath, route.taskGroup, route.task, route.function)
+	parsed.Path, err = url.PathUnescape(rawPath)
+	if err != nil {
+		return "", fmt.Errorf("invalid HTTP endpoint path: %w", err)
+	}
+	parsed.RawPath = rawPath
 	return parsed.String(), nil
 }

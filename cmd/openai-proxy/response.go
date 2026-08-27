@@ -345,7 +345,7 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 
 	streamStarted := false
 
-	writeChunk := func(chunk openAIChunk) {
+	writeChunk := func(chunk any) {
 		if !streamStarted {
 			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-cache")
@@ -428,9 +428,7 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 				"finish_reason": nil,
 			}},
 		}
-		data, _ := json.Marshal(chunk)
-		fmt.Fprintf(w, "data: %s\n\n", data)
-		flusher.Flush()
+		writeChunk(chunk)
 	}
 
 	// Track generated IDs for tool-call deltas by index so that
@@ -501,9 +499,7 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 				"finish_reason": nil,
 			}},
 		}
-		data, _ := json.Marshal(chunk)
-		fmt.Fprintf(w, "data: %s\n\n", data)
-		flusher.Flush()
+		writeChunk(chunk)
 	}
 
 	sawToolCall := false
@@ -512,6 +508,10 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 		chunk, ok := <-chunks
 		if !ok {
 			break
+		}
+		// The first chunk synchronizes RequestID with the SDK.
+		if h.httpBackend && !streamStarted && completion.RequestID != "" {
+			id = "chatcmpl-" + completion.RequestID
 		}
 		reasoning := chunk.ReasoningContent
 		if reasoning == "" {
@@ -547,6 +547,10 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 				emitToolCallDelta(chunk.Index, d, includeRole)
 			}
 		}
+	}
+	// Channel close synchronizes the final RequestID and Error.
+	if h.httpBackend && !streamStarted && completion.RequestID != "" {
+		id = "chatcmpl-" + completion.RequestID
 	}
 
 	// Check for streaming error
@@ -697,6 +701,9 @@ func (h *handler) writeCompletionsStream(w http.ResponseWriter, completion *sdk.
 
 	// Content chunks from SDK (no role chunk for completions API)
 	for chunk := range completion.Chunks {
+		if h.httpBackend && !streamStarted && completion.RequestID != "" {
+			id = "cmpl-" + completion.RequestID
+		}
 		if chunk.Content == "" {
 			continue
 		}
@@ -710,6 +717,9 @@ func (h *handler) writeCompletionsStream(w http.ResponseWriter, completion *sdk.
 			},
 		}
 		writeChunk(contentChunk)
+	}
+	if h.httpBackend && !streamStarted && completion.RequestID != "" {
+		id = "cmpl-" + completion.RequestID
 	}
 
 	// Check for streaming error

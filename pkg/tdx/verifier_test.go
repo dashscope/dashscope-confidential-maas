@@ -24,10 +24,12 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestDebugfFollowsCMAASDebugSetting verifies TDX diagnostics are silent by default and use the logger when enabled.
@@ -111,7 +113,7 @@ func loadTestCollateral(t *testing.T, quote *TdxEcdsaQuote, extractFromPCK bool)
 				t.Fatalf("Failed to extract FMSPC from PCK cert: %v", err)
 			}
 
-			fmspc = hex.EncodeToString(fmspcBytes)
+			fmspc = strings.ToUpper(hex.EncodeToString(fmspcBytes))
 		} else {
 			// Infer FMSPC from quote version (simple heuristic)
 			if quote.Header.Version == 4 {
@@ -175,10 +177,6 @@ type mockCollateralProvider struct {
 
 func (m *mockCollateralProvider) GetCollateral(quote *TdxEcdsaQuote) (*Collateral, error) {
 	return m.collateral, m.err
-}
-
-func (m *mockCollateralProvider) RefreshCollateral(fmspc []byte) error {
-	return nil
 }
 
 // newMockQuoteVerifier creates a QuoteVerifier with mock collateral from testdata
@@ -326,6 +324,57 @@ func TestVerifyQuoteValid(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestVerifyQuoteWithIntelPCS verifies real TDX quotes end to end with collateral retrieved from Intel PCS.
+func TestVerifyQuoteWithIntelPCS(t *testing.T) {
+	if os.Getenv("CMAAS_RUN_INTEL_PCS_INTEGRATION") != "1" {
+		t.Skip("set CMAAS_RUN_INTEL_PCS_INTEGRATION=1 to run the live Intel PCS integration test")
+	}
+
+	quoteFiles := []string{
+		"tdx_quote_4.dat",
+		"tdx_quote_5_2.dat",
+		"tdx_quote_pai.dat",
+	}
+
+	for _, quoteFile := range quoteFiles {
+		t.Run(quoteFile, func(t *testing.T) {
+			quoteData, _ := loadTestQuote(t, quoteFile)
+			verifier := NewQuoteVerifier("https://api.trustedservices.intel.com")
+
+			result, ret := verifier.VerifyQuote(quoteData)
+
+			require.Equal(t, SGX_QL_SUCCESS, ret)
+			require.NotNil(t, result)
+			assert.Contains(t, []QvResultType{
+				SGX_QL_QV_RESULT_OK,
+				SGX_QL_QV_RESULT_OUT_OF_DATE,
+				SGX_QL_QV_RESULT_OUT_OF_DATE_CONFIG_NEEDED,
+				SGX_QL_QV_RESULT_CONFIG_NEEDED,
+				SGX_QL_QV_RESULT_SW_HARDENING_NEEDED,
+				SGX_QL_QV_RESULT_CONFIG_AND_SW_HARDENING_NEEDED,
+				TEE_QV_RESULT_TD_RELAUNCH_ADVISED,
+				TEE_QV_RESULT_TD_RELAUNCH_ADVISED_CONFIG_NEEDED,
+			}, result.QvResult)
+			assert.NotNil(t, result.ParsedQuote)
+			assert.NotNil(t, result.SupplementalData)
+			assert.NotEmpty(t, result.SupplementalDataBuf)
+		})
+	}
+}
+
+// TestVerifyQuoteExpiredCollateralStatusIsNonFatal verifies expiration is reported without overriding a successful quote result.
+func TestVerifyQuoteExpiredCollateralStatusIsNonFatal(t *testing.T) {
+	quoteData, _ := loadTestQuote(t, "tdx_quote_5.dat")
+	verifier := NewQuoteVerifier("https://sgx-dcap-server.cn-hangzhou.aliyuncs.com")
+
+	result, ret := verifier.VerifyQuote(quoteData)
+
+	require.Equal(t, SGX_QL_SUCCESS, ret)
+	require.NotNil(t, result)
+	assert.Equal(t, 1, result.CollateralExpStatus)
+	assert.Equal(t, SGX_QL_QV_RESULT_OK, result.QvResult)
 }
 
 // TestVerifyQuoteInvalid tests VerifyQuote with various invalid quote scenarios

@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/dashscope/dashscope-confidential-maas/pkg/attestation"
@@ -86,15 +87,13 @@ type ImageURL struct {
 func (m Message) MarshalJSON() ([]byte, error) {
 	type wireMessage struct {
 		Role       string      `json:"role"`
-		Content    interface{} `json:"content,omitempty"`
+		Content    interface{} `json:"content"`
 		ToolCalls  []ToolCall  `json:"tool_calls,omitempty"`
 		ToolCallID string      `json:"tool_call_id,omitempty"`
 	}
-	var content interface{}
+	var content interface{} = m.Content
 	if len(m.ContentParts) > 0 {
 		content = m.ContentParts
-	} else if m.Content != "" {
-		content = m.Content
 	}
 	return json.Marshal(wireMessage{
 		Role:       m.Role,
@@ -154,7 +153,7 @@ type Tool struct {
 type FunctionSchema struct {
 	Name        string                 `json:"name"`
 	Description string                 `json:"description,omitempty"`
-	Parameters  map[string]interface{} `json:"parameters,omitempty"`
+	Parameters  map[string]interface{} `json:"parameters"`
 }
 
 // ToolCall represents a single tool/function call from the assistant.
@@ -433,9 +432,10 @@ type Options struct {
 	ReuseSession   bool          // Legacy transport compatibility option
 	PubKeyCacheTTL time.Duration // Public key cache TTL (default: 12h, -1 to disable cache)
 
-	// AllowAttestationFallback permits key negotiation to continue when TEE,
-	// transparency log, or measurement verification fails. The default is false.
-	AllowAttestationFallback bool
+	// GatewayExtraHeaders adds headers to gateway HTTP requests and WebSocket
+	// handshakes. These values override headers loaded from
+	// CMAAS_GATEWAY_EXTRA_HEADERS and SDK-generated headers with the same name.
+	GatewayExtraHeaders http.Header
 
 	// TransparencyLogs configures the transparency log instances recognized by
 	// this client. When empty, the built-in Sigstore and OpenAnolis Rekor v1
@@ -449,8 +449,16 @@ type Options struct {
 	//   Windows: %APPDATA%\dashscope-confidential-maas\transparency-reports\
 	TransparencyReportDir string
 
+	// NoPromptInTransparencyReport omits plaintext prompts from local transparency
+	// audit records while preserving all other record fields and attestation materials.
+	NoPromptInTransparencyReport bool
+
 	// DisableTransparencyReport disables local persistence of transparency audit records.
 	DisableTransparencyReport bool
+
+	// AllowAttestationFallback permits key negotiation to continue when TEE,
+	// transparency log, or measurement verification fails. The default is false.
+	AllowAttestationFallback bool
 }
 
 // TransparencyLogConfig configures one transparency log service instance.

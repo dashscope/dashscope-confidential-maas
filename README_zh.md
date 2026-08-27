@@ -61,7 +61,8 @@ bin/cmaas-client \
 | `--model`    | 是 | *(无)* | 用于网关路由的模型名 |
 | `--prompt`   | 是 | *(无)* | 待发送的推理 prompt |
 | `--stream`   | 否 | `false` | 是否启用流式模式 |
-| `--allow-attestation-fallback` | 否 | `false` | 允许远程证明失败时自动降级；相关安全影响见下文 |
+| `--transparency-report-dir` | 否 | 随操作系统而定 | 本地透明审计报告的保存目录 |
+| `--no-prompt-in-transparency-report` | 否 | `false` | 本地透明审计报告中不包含 prompt |
 
 **注意**：必须通过 `DASHSCOPE_API_KEY` 环境变量传入用于鉴权的 API Key。
 
@@ -132,11 +133,14 @@ sdk.NewClient(&sdk.Options{
     Model    string     // 百炼上的模型名（必填）
 
     PubKeyCacheTTL           time.Duration // 服务端公钥缓存 TTL（默认 12h，-1 表示禁用）
-    AllowAttestationFallback bool          // 允许远程证明失败时自动降级（默认 false）
+    GatewayExtraHeaders      http.Header   // 访问百炼网关时附加的自定义 Header
 
     TransparencyLogs          []sdk.TransparencyLogConfig // 可信透明日志实例配置
     TransparencyReportDir     string                      // 审计报告目录（默认随操作系统而定）
     DisableTransparencyReport bool                        // 关闭本地审计报告持久化
+    NoPromptInTransparencyReport bool                     // 本地透明审计报告中不包含 prompt
+
+    AllowAttestationFallback bool // 允许远程证明失败时自动降级（默认 false）
 })
 ```
 
@@ -146,7 +150,7 @@ sdk.NewClient(&sdk.Options{
 
 - **`PubKeyCacheTTL`**：远程证明验证需要从 TEE 厂商拉取 collateral，并查询透明日志的 inclusion proof，可能引入显著时延。为降低开销，SDK 支持对已验证的服务端公钥进行缓存。在负载均衡部署中，客户端可能连接到多个后端节点，缓存机制可以显著加速对已验证节点的再次连接。如希望强制每次都执行完整验证，可将该值设为 `-1` 以禁用缓存。
 
-- **`AllowAttestationFallback`**：默认关闭。开启后，允许在远程证明报告、透明日志或度量验证失败时进行降级。临时密钥签名验证和密钥派生仍然强制执行，但返回结果的 `VerifiedAt` 为零。
+- **`GatewayExtraHeaders`**：附加到百炼网关请求的 Header。
 
 - **`TransparencyLogs`**：配置可信透明日志实例。为空时使用 SDK 内置的 Sigstore Rekor 配置。
 
@@ -155,13 +159,26 @@ sdk.NewClient(&sdk.Options{
   - Linux：`$XDG_DATA_HOME/dashscope-confidential-maas/transparency-reports/`
   - Windows：`%APPDATA%\dashscope-confidential-maas\transparency-reports\`
 
-- **`DisableTransparencyReport`**：设为 `true` 可关闭本地透明审计报告的持久化。
+- **`NoPromptInTransparencyReport`**：设为 `true` 后，本地透明审计报告中不包含 prompt，其他报告字段和远程证明材料仍正常保存。
+
+- **`DisableTransparencyReport`**：设为 `true` 可关闭本地透明审计报告的持久化。（不建议）
+
+- **`AllowAttestationFallback`**：默认关闭。开启后，允许在远程证明报告、透明日志或度量验证失败时进行降级。临时密钥签名验证和密钥派生仍然强制执行，但返回结果的 `VerifiedAt` 为零值。
+
+**环境变量**：
+
+以下环境变量对基于 SDK 构建的应用生效。
+
+- **`CMAAS_GATEWAY_EXTRA_HEADERS`**：设置访问百炼网关时附加的 Header，格式为逗号分隔的 `name=value`，优先级低于 `GatewayExtraHeaders`。
+- **`CMAAS_DEBUG`**：设为 `true` 可启用 SDK 诊断日志；两个代理还会记录完整的明文 HTTP 请求体与响应体。
 
 ### 协议兼容 HTTP 代理
 
 针对已经基于 OpenAI 或 Anthropic 协议构建的集成场景，本仓库提供两个基于 SDK 的本地 HTTP 代理。每个 worker 持有一个独立的 CMaaS 客户端，其会话内请求会被尽量路由到同一个后端节点。
 
 > **注意**：两个代理会处理明文 API 请求，必须运行在用户的可信环境中。
+
+两个代理默认均监听 `127.0.0.1:8080`，默认 worker 数量均为 32。同一主机同时运行两个代理时，需要通过 `--listen` 为其中一个指定不同端口。如需允许其他主机访问，必须通过 `--listen` 显式指定非回环地址（例如 `0.0.0.0:8080`），并配置网络访问控制，避免将未受保护的代理服务直接暴露到不可信网络。
 
 `X-DashScope-CMaaS-Proxy-Affinity` 请求头可用于让具有相同标识的请求选择同一个代理 worker；未设置时按轮询选择。该请求头只用于亲和性路由，不作为鉴权或租户隔离边界。
 
@@ -177,8 +194,8 @@ export DASHSCOPE_API_KEY=your_api_key
 bin/openai-proxy \
   --endpoint https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services \
   --model    <code> \
-  --listen   :8080 \
-  --workers  8
+  --listen   127.0.0.1:8080 \
+  --workers  32
 ```
 
 提供的端点：
@@ -193,10 +210,12 @@ bin/openai-proxy \
 | `--endpoint`  | 是 | *(无)*  | 百炼网关 endpoint 地址 |
 | `--model`     | 是 | *(无)*  | 用于网关路由的模型名 |
 | `--served-model-name` | 否 | `--model` | 对 API 客户端暴露的模型名 |
-| `--listen`    | 否 | `:8080` | HTTP 监听地址 |
-| `--workers`   | 否 | `8`     | CMaaS 客户端数量（每个客户端对应一条固定后端路由链路） |
+| `--listen`    | 否 | `127.0.0.1:8080` | HTTP 监听地址；如需远程访问须显式指定非回环地址 |
+| `--workers`   | 否 | `32`    | CMaaS 客户端数量（每个客户端对应一条固定后端路由链路） |
 | `--max-concurrency` | 否 | `0` | HTTP 后端最大并发数（`0` 表示不限制） |
 | `--cache-ttl` | 否 | `12h`   | 服务端公钥缓存 TTL（`0` 表示禁用） |
+| `--transparency-report-dir` | 否 | 随操作系统而定 | 本地透明审计报告的保存目录 |
+| `--no-prompt-in-transparency-report` | 否 | `false` | 本地透明审计报告中不包含 prompt |
 
 启动前需要在环境中设置 `DASHSCOPE_API_KEY`。
 
@@ -247,8 +266,8 @@ export DASHSCOPE_API_KEY=your_api_key
 bin/anthropic-proxy \
   --endpoint https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services \
   --model    <code> \
-  --listen   :8080 \
-  --workers  8
+  --listen   127.0.0.1:8080 \
+  --workers  32
 ```
 
 提供的端点：
@@ -257,6 +276,21 @@ bin/anthropic-proxy \
 - `GET  /v1/models`   —— 仅包含 `--model` 参数所指模型的列表
 
 参数与 OpenAI 代理基本一致，同样需要在环境中设置 `DASHSCOPE_API_KEY`。
+
+`curl` 调用 messages 端点示例：
+
+```bash
+curl http://localhost:8080/v1/messages \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "<code>",
+    "max_tokens": 128,
+    "messages": [
+      {"role": "user", "content": "What is confidential computing?"}
+    ],
+    "stream": false
+  }'
+```
 
 Anthropic Python SDK 调用示例：
 
@@ -272,9 +306,11 @@ resp = client.messages.create(
 print(resp.content[0].text)
 ```
 
-两个代理在日志中都会打印每个请求的关联 ID（`chatcmpl-…` / `msg_…`），并与 `request_id` 或 `task_id` 一起输出，便于问题排查。两个代理均可通过 `CMAAS_ALLOW_ATTESTATION_FALLBACK=true` 显式启用远程证明 fallback，且启用 fallback 时会输出安全告警。
+两个代理在日志中都会打印每个请求的关联 ID（`chatcmpl-…` / `msg_…`），并与 `request_id` 或 `task_id` 一起输出，便于问题排查。
 
-设置 `CMAAS_DEBUG=true` 可启用 SDK debug 日志。在 `openai-proxy` 和 `anthropic-proxy` 中，同一开关还会记录完整的明文 HTTP 请求体与响应体，包括 prompt、工具参数和模型输出。
+**环境变量**：
+
+- **`CMAAS_ALLOW_ATTESTATION_FALLBACK`**：设为 `true` 可开启远程证明验证降级，默认关闭。启用时代理会输出安全告警。
 
 #### 远程证明结果
 
@@ -289,6 +325,15 @@ print(resp.content[0].text)
 - **RTMR[0-3]**：固件、内核、应用等运行时度量寄存器
 - **TD Attributes**：Trust Domain 的配置属性
 - **Debug Enabled**：TEE 是否处于 debug 模式
+
+> **TDX Collateral 服务与缓存**
+>
+> 验证 TDX Quote 时需要从 Intel PCS（或 PCCS 缓存服务）获取 Collateral 材料。当前 SDK 默认使用阿里云 PCCS 缓存服务，也支持通过环境变量或 QCNL 配置文件指定其他服务。
+>
+> **相关设置**
+>
+> - **`PCCS_URL`**：指定 PCS/PCCS 服务地址，优先级高于 QCNL 配置文件 `/etc/sgx_default_qcnl.conf` 中的 `PCCS_URL` 和默认阿里云 PCCS。例如在 `cn-beijing` 的 VPC 环境中可设置 `PCCS_URL=https://sgx-dcap-server-vpc.cn-beijing.aliyuncs.com`，也可以在 QCNL 配置文件中设置 `PCCS_URL=https://sgx-dcap-server-vpc.cn-beijing.aliyuncs.com/sgx/certification/v4/`。
+> - **`PCCS_EXTRA_HEADERS`**：设置 PCS/PCCS 请求附加的 Header，格式为逗号分隔的 `name=value`。
 
 #### 透明日志验证
 

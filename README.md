@@ -63,7 +63,8 @@ bin/cmaas-client \
 | `--model`    | Yes | *(none)* | Model name for gateway routing |
 | `--prompt`   | Yes | *(none)* | Inference prompt to send |
 | `--stream`   | No  | `false`  | Enable streaming mode |
-| `--allow-attestation-fallback` | No | `false` | Allow automatic fallback when attestation fails; see the security implications below |
+| `--transparency-report-dir` | No | OS-specific | Directory for local transparency reports |
+| `--no-prompt-in-transparency-report` | No | `false` | Exclude prompts from local transparency reports |
 
 **Note**: The `DASHSCOPE_API_KEY` environment variable must be set for authentication.
 
@@ -134,11 +135,14 @@ sdk.NewClient(&sdk.Options{
     Model    string     // Model code on Model Studio (required)
 
     PubKeyCacheTTL           time.Duration // Public key cache TTL (default: 12h, -1 to disable)
-    AllowAttestationFallback bool          // Allow automatic fallback on attestation failure (default: false)
+    GatewayExtraHeaders      http.Header   // Additional Model Studio gateway headers
 
     TransparencyLogs          []sdk.TransparencyLogConfig // Trusted transparency log instance configurations
     TransparencyReportDir     string                      // Audit report directory (default: OS-specific)
     DisableTransparencyReport bool                        // Disable local audit report persistence
+    NoPromptInTransparencyReport bool                     // Exclude prompts from local transparency reports
+
+    AllowAttestationFallback bool // Allow automatic fallback on attestation failure (default: false)
 })
 ```
 
@@ -148,7 +152,7 @@ sdk.NewClient(&sdk.Options{
 
 - **`PubKeyCacheTTL`**: Remote attestation verification requires fetching collateral from the TEE vendor and querying transparency log inclusion proofs, which may introduce significant latency. To reduce this overhead, the SDK caches verified server public keys. In load-balanced deployments, the client may connect to multiple backend nodes, and the cache significantly accelerates subsequent connections to previously verified nodes. Set this value to `-1` to disable the cache and force full verification every time.
 
-- **`AllowAttestationFallback`**: Disabled by default. When enabled, failures in remote attestation reports, transparency logs, or measurement verification may fall back instead of aborting. Ephemeral-key signature verification and key derivation remain mandatory, but the returned result has a zero `VerifiedAt`.
+- **`GatewayExtraHeaders`**: Headers added to Model Studio gateway requests.
 
 - **`TransparencyLogs`**: Configures trusted transparency log instances. When empty, the SDK uses its built-in Sigstore Rekor configuration.
 
@@ -157,13 +161,26 @@ sdk.NewClient(&sdk.Options{
   - Linux: `$XDG_DATA_HOME/dashscope-confidential-maas/transparency-reports/`
   - Windows: `%APPDATA%\dashscope-confidential-maas\transparency-reports\`
 
-- **`DisableTransparencyReport`**: Set to `true` to disable local persistence of transparency reports.
+- **`NoPromptInTransparencyReport`**: Set to `true` to exclude prompts from local transparency reports while preserving all other report fields and attestation materials.
+
+- **`DisableTransparencyReport`**: Set to `true` to disable local persistence of transparency reports. (Not recommended.)
+
+- **`AllowAttestationFallback`**: Disabled by default. When enabled, failures in remote attestation reports, transparency logs, or measurement verification may fall back instead of aborting. Ephemeral-key signature verification and key derivation remain mandatory, but the returned result has a zero `VerifiedAt`.
+
+**Environment variables**:
+
+The following environment variables apply to applications built on the SDK.
+
+- **`CMAAS_GATEWAY_EXTRA_HEADERS`**: Sets headers added to Model Studio gateway requests as comma-separated `name=value` pairs. Its priority is lower than `GatewayExtraHeaders`.
+- **`CMAAS_DEBUG`**: Set to `true` to enable SDK diagnostic logs. The two proxies also log complete plaintext HTTP request and response bodies.
 
 ### Compatible HTTP Proxies
 
 For integrations that already speak OpenAI or Anthropic protocols, the repository ships two local HTTP proxies built on top of the SDK. Each worker owns an independent CMaaS client, and requests within its session are routed to the same backend node whenever possible.
 
 > **Note**: Both proxies handle plaintext API requests and must run within the user's trusted environment.
+
+Both proxies listen on `127.0.0.1:8080` by default and default to 32 workers. To run both proxies on the same host, set a different `--listen` port for one of them. To accept connections from other hosts, explicitly set `--listen` to a non-loopback address (for example, `0.0.0.0:8080`) and enforce appropriate network access controls; do not expose an unprotected proxy directly to an untrusted network.
 
 The `X-DashScope-CMaaS-Proxy-Affinity` request header lets requests with the same identifier select the same proxy worker; requests without it use round-robin selection. The header is used only for affinity routing and is not an authentication or tenant-isolation boundary.
 
@@ -179,8 +196,8 @@ export DASHSCOPE_API_KEY=your_api_key
 bin/openai-proxy \
   --endpoint https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services \
   --model    <code> \
-  --listen   :8080 \
-  --workers  8
+  --listen   127.0.0.1:8080 \
+  --workers  32
 ```
 
 Endpoints:
@@ -194,10 +211,12 @@ Flags:
 | `--endpoint`  | Yes | *(none)* | Model Studio gateway endpoint |
 | `--model`     | Yes | *(none)* | Model name passed to the gateway for routing |
 | `--served-model-name` | No | `--model` | Model name exposed to API clients |
-| `--listen`    | No  | `:8080`  | HTTP listen address |
-| `--workers`   | No  | `8`      | Number of CMaaS clients (each corresponds to a fixed backend routing path) |
+| `--listen`    | No  | `127.0.0.1:8080` | HTTP listen address; explicitly use a non-loopback address for remote access |
+| `--workers`   | No  | `32`     | Number of CMaaS clients (each corresponds to a fixed backend routing path) |
 | `--max-concurrency` | No | `0` | Maximum concurrent HTTP-backend requests (`0` disables the limit) |
 | `--cache-ttl` | No  | `12h`    | Public key cache TTL (`0` disables the cache) |
+| `--transparency-report-dir` | No | OS-specific | Directory for local transparency reports |
+| `--no-prompt-in-transparency-report` | No | `false` | Exclude prompts from local transparency reports |
 
 `DASHSCOPE_API_KEY` must be set in the environment.
 
@@ -248,8 +267,8 @@ export DASHSCOPE_API_KEY=your_api_key
 bin/anthropic-proxy \
   --endpoint https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services \
   --model    <code> \
-  --listen   :8080 \
-  --workers  8
+  --listen   127.0.0.1:8080 \
+  --workers  32
 ```
 
 Endpoints:
@@ -257,6 +276,21 @@ Endpoints:
 - `GET  /v1/models`   — single-model list reflecting the `--model` flag
 
 Flags are generally the same as the OpenAI proxy. `DASHSCOPE_API_KEY` must also be set in the environment.
+
+Example using `curl` against the messages endpoint:
+
+```bash
+curl http://localhost:8080/v1/messages \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "<code>",
+    "max_tokens": 128,
+    "messages": [
+      {"role": "user", "content": "What is confidential computing?"}
+    ],
+    "stream": false
+  }'
+```
 
 Example with the Anthropic Python SDK:
 
@@ -272,9 +306,11 @@ resp = client.messages.create(
 print(resp.content[0].text)
 ```
 
-Both proxies log a per-request correlation id (`chatcmpl-…` / `msg_…`) alongside the `request_id` or `task_id` to support troubleshooting. Either proxy can explicitly enable attestation fallback with `CMAAS_ALLOW_ATTESTATION_FALLBACK=true`; enabling fallback emits a security warning.
+Both proxies log a per-request correlation id (`chatcmpl-…` / `msg_…`) alongside the `request_id` or `task_id` to support troubleshooting.
 
-Set `CMAAS_DEBUG=true` to enable SDK debug logs. In `openai-proxy` and `anthropic-proxy`, the same setting also logs complete plaintext HTTP request and response bodies, including prompts, tool arguments, and model output.
+**Environment variables**:
+
+- **`CMAAS_ALLOW_ATTESTATION_FALLBACK`**: Set to `true` to enable attestation fallback. It is disabled by default, and either proxy emits a security warning when it is enabled.
 
 #### Attestation Result
 
@@ -288,6 +324,15 @@ Call `result.TEEDetailsJSON()` to extract TEE-specific key fields as JSON. For I
 - **RTMR[0-3]**: Runtime measurement registers for firmware, kernel, and application layers
 - **TD Attributes**: Trust domain configuration attributes
 - **Debug Enabled**: Whether the TEE is running in debug mode
+
+> **TDX Collateral Service and Cache**
+>
+> TDX Quote verification requires collateral from Intel PCS or a PCCS caching service. The SDK uses Alibaba Cloud PCCS by default and also supports specifying another service through an environment variable or the QCNL configuration file.
+>
+> **Related settings**
+>
+> - **`PCCS_URL`**: Specifies the PCS/PCCS service URL. It takes precedence over `PCCS_URL` in the QCNL configuration file `/etc/sgx_default_qcnl.conf` and the default Alibaba Cloud PCCS. For example, in a `cn-beijing` VPC environment, set `PCCS_URL=https://sgx-dcap-server-vpc.cn-beijing.aliyuncs.com`, or set `PCCS_URL=https://sgx-dcap-server-vpc.cn-beijing.aliyuncs.com/sgx/certification/v4/` in the QCNL configuration file.
+> - **`PCCS_EXTRA_HEADERS`**: Sets headers added to PCS/PCCS requests as comma-separated `name=value` pairs.
 
 #### Transparency Log Verification
 

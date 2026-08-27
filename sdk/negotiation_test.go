@@ -76,8 +76,8 @@ func TestFinishKeyNegotiationAllowsAttestationFallback(t *testing.T) {
 		APIKey:                    "test-api-key",
 		Model:                     "test-model",
 		PubKeyCacheTTL:            time.Hour,
-		AllowAttestationFallback:  true,
 		DisableTransparencyReport: true,
+		AllowAttestationFallback:  true,
 	})
 	require.NoError(t, err)
 	defer client.Close()
@@ -141,8 +141,8 @@ func TestFinishKeyNegotiationAllowsTransparencyFallback(t *testing.T) {
 		APIKey:                    "test-api-key",
 		Model:                     "test-model",
 		PubKeyCacheTTL:            time.Hour,
-		AllowAttestationFallback:  true,
 		DisableTransparencyReport: true,
+		AllowAttestationFallback:  true,
 	})
 	require.NoError(t, err)
 	defer client.Close()
@@ -190,8 +190,8 @@ func TestFinishKeyNegotiationAllowsMeasurementFallback(t *testing.T) {
 		APIKey:                    "test-api-key",
 		Model:                     "test-model",
 		PubKeyCacheTTL:            time.Hour,
-		AllowAttestationFallback:  true,
 		DisableTransparencyReport: true,
+		AllowAttestationFallback:  true,
 	})
 	require.NoError(t, err)
 	defer client.Close()

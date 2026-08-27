@@ -22,12 +22,12 @@
 //	./anthropic-proxy \
 //	    --endpoint https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services \
 //	    --model <model-name> \
-//	    --listen :8081 \
-//	    --workers 16
+//	    --listen 127.0.0.1:8080 \
+//	    --workers 32
 //
-// Then point any Anthropic-SDK client at http://localhost:8081:
+// Then point any Anthropic-SDK client at http://localhost:8080:
 //
-//	client = anthropic.Anthropic(base_url="http://localhost:8081", api_key="ignored")
+//	client = anthropic.Anthropic(base_url="http://localhost:8080", api_key="ignored")
 //	client.messages.create(model="...", max_tokens=64,
 //	    messages=[{"role":"user","content":"hello"}])
 package main
@@ -425,7 +425,6 @@ func (p *pool) close() {
 type handler struct {
 	pool            *pool
 	model           string
-	clientAPIKey    string
 	servedModelName string
 	httpBackend     bool
 	inferenceSlots  chan struct{}
@@ -570,15 +569,6 @@ func (h *handler) messages(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeAnthropicError(w, http.StatusMethodNotAllowed, "", "method not allowed", "")
 		return
-	}
-
-	// Validate API key if the proxy is configured with one.
-	if h.clientAPIKey != "" {
-		auth := r.Header.Get("Authorization")
-		if !strings.HasPrefix(auth, "Bearer ") || strings.TrimPrefix(auth, "Bearer ") != h.clientAPIKey {
-			writeAnthropicError(w, http.StatusUnauthorized, "InvalidApiKey", "invalid API key", "")
-			return
-		}
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
@@ -845,12 +835,14 @@ func applyMessageParameters(req *anthropicRequest, sdkReq *sdk.ChatCompletionReq
 		if sdkReq.ChatTemplateKwargs == nil {
 			sdkReq.ChatTemplateKwargs = make(map[string]interface{}, 1)
 		}
+		sdkReq.ChatTemplateKwargs["thinking"] = true
 		sdkReq.ChatTemplateKwargs["enable_thinking"] = true
 		sdkReq.ThinkingTokenBudget = req.Thinking.BudgetTokens
 	case "adaptive":
 		if sdkReq.ChatTemplateKwargs == nil {
 			sdkReq.ChatTemplateKwargs = make(map[string]interface{}, 1)
 		}
+		sdkReq.ChatTemplateKwargs["thinking"] = true
 		sdkReq.ChatTemplateKwargs["enable_thinking"] = true
 	case "disabled":
 		if req.Thinking.BudgetTokens != nil {
@@ -859,6 +851,9 @@ func applyMessageParameters(req *anthropicRequest, sdkReq *sdk.ChatCompletionReq
 		if sdkReq.ChatTemplateKwargs == nil {
 			sdkReq.ChatTemplateKwargs = make(map[string]interface{}, 1)
 		}
+		// Set both supported aliases explicitly so Anthropic's disabled switch
+		// remains authoritative when other reasoning controls are present.
+		sdkReq.ChatTemplateKwargs["thinking"] = false
 		sdkReq.ChatTemplateKwargs["enable_thinking"] = false
 	default:
 		return fmt.Errorf("thinking.type must be in (enabled, adaptive, disabled), got %q", req.Thinking.Type)
@@ -884,6 +879,14 @@ func translateAnthropicTools(raw json.RawMessage) ([]sdk.Tool, error) {
 	for i, t := range in {
 		if t.Name == "" {
 			return nil, fmt.Errorf("tools[%d] missing name", i)
+		}
+		// Preserve an explicit empty Anthropic input_schema by normalizing it to
+		// an equivalent non-empty JSON object schema.
+		if len(t.InputSchema) == 0 {
+			t.InputSchema = map[string]interface{}{
+				"type":       "object",
+				"properties": map[string]interface{}{},
+			}
 		}
 		out[i] = sdk.Tool{
 			Type: "function",
@@ -1257,16 +1260,10 @@ func buildSDKMessages(system json.RawMessage, in []anthropicMessage) ([]sdk.Mess
 
 		var pendingText strings.Builder
 		var pendingToolCalls []sdk.ToolCall
+		pendingSeen := false
 
 		flushPending := func() {
-			if pendingText.Len() == 0 && len(pendingToolCalls) == 0 {
-				// Anthropic accepts empty-content messages; ensure the
-				// message is still emitted with an empty string so the
-				// backend doesn't reject the request for missing messages.
-				out = append(out, sdk.Message{
-					Role:    m.Role,
-					Content: "",
-				})
+			if !pendingSeen {
 				return
 			}
 			out = append(out, sdk.Message{
@@ -1276,6 +1273,7 @@ func buildSDKMessages(system json.RawMessage, in []anthropicMessage) ([]sdk.Mess
 			})
 			pendingText.Reset()
 			pendingToolCalls = nil
+			pendingSeen = false
 		}
 
 		for j, b := range blocks {
@@ -1285,6 +1283,7 @@ func buildSDKMessages(system json.RawMessage, in []anthropicMessage) ([]sdk.Mess
 				// extractDocumentText); it feeds the conversation like a text
 				// block. The citations config on it is a no-op at this layer.
 				pendingText.WriteString(b.Text)
+				pendingSeen = true
 			case "tool_use":
 				if m.Role != "assistant" {
 					return nil, fmt.Errorf("messages[%d].content[%d] tool_use is only valid in assistant messages", i, j)
@@ -1297,6 +1296,7 @@ func buildSDKMessages(system json.RawMessage, in []anthropicMessage) ([]sdk.Mess
 						Arguments: string(b.ToolInput),
 					},
 				})
+				pendingSeen = true
 			case "tool_result":
 				if m.Role != "user" {
 					return nil, fmt.Errorf("messages[%d].content[%d] tool_result is only valid in user messages", i, j)
@@ -1310,6 +1310,11 @@ func buildSDKMessages(system json.RawMessage, in []anthropicMessage) ([]sdk.Mess
 			}
 		}
 		flushPending()
+		if len(blocks) == 0 {
+			// Preserve an explicitly empty Anthropic message, but do not add
+			// empty user messages around messages containing only tool_result.
+			out = append(out, sdk.Message{Role: m.Role, Content: ""})
+		}
 	}
 	return out, nil
 }
@@ -1723,12 +1728,13 @@ func anthropicSDKErrorDetails(err error, requestID string) (int, string, string,
 func main() {
 	endpoint := flag.String("endpoint", "", "Model Studio gateway endpoint (required)")
 	model := flag.String("model", "", "Model name (required)")
-	clientAPIKey := flag.String("client-api-key", "", "API key that clients must present (empty = no auth)")
 	servedModelName := flag.String("served-model-name", "", "Served model name exposed to API clients (defaults to --model)")
-	listen := flag.String("listen", ":8081", "HTTP listen address")
-	workers := flag.Int("workers", 8, "Number of CMaaS clients and sticky backend paths")
+	listen := flag.String("listen", "127.0.0.1:8080", "HTTP listen address (use a non-loopback address explicitly for remote access)")
+	workers := flag.Int("workers", 32, "Number of CMaaS clients and sticky backend paths")
 	maxConcurrency := flag.Int("max-concurrency", 0, "Maximum concurrent HTTP-backend requests (0 = unlimited)")
 	cacheTTL := flag.Duration("cache-ttl", 12*time.Hour, "Public key cache TTL (set 0 to disable)")
+	transparencyReportDir := flag.String("transparency-report-dir", "", "Directory for local transparency reports (default: OS-specific)")
+	noPromptInTransparencyReport := flag.Bool("no-prompt-in-transparency-report", false, "Exclude prompts from local transparency reports")
 	flag.Parse()
 
 	if *endpoint == "" {
@@ -1759,11 +1765,13 @@ func main() {
 	}
 
 	opts := &sdk.Options{
-		Endpoint:                 *endpoint,
-		APIKey:                   apiKey,
-		Model:                    *model,
-		PubKeyCacheTTL:           ttl,
-		AllowAttestationFallback: allowAttestationFallback,
+		Endpoint:                     *endpoint,
+		APIKey:                       apiKey,
+		Model:                        *model,
+		PubKeyCacheTTL:               ttl,
+		TransparencyReportDir:        *transparencyReportDir,
+		NoPromptInTransparencyReport: *noPromptInTransparencyReport,
+		AllowAttestationFallback:     allowAttestationFallback,
 	}
 
 	log.Printf("Creating pool of %d CMaaS client sessions...", *workers)
@@ -1777,7 +1785,6 @@ func main() {
 	h := &handler{
 		pool:            p,
 		model:           *model,
-		clientAPIKey:    *clientAPIKey,
 		servedModelName: *servedModelName,
 		httpBackend:     httpBackend,
 	}
@@ -1799,7 +1806,7 @@ func main() {
 	log.Printf("  GET  /v1/models")
 	log.Printf("")
 	log.Printf("Example (Anthropic Python SDK):")
-	log.Printf("  client = anthropic.Anthropic(base_url=\"http://localhost%s\", api_key=\"ignored\")", *listen)
+	log.Printf("  client = anthropic.Anthropic(base_url=\"http://%s\", api_key=\"ignored\")", *listen)
 	log.Printf("  client.messages.create(model=%q, max_tokens=64,", h.effectiveServedModelName())
 	log.Printf("      messages=[{\"role\":\"user\",\"content\":\"hello\"}])")
 	log.Printf("")

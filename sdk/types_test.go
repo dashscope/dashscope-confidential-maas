@@ -15,12 +15,29 @@
 package sdk
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMessageMarshalPreservesEmptyContent(t *testing.T) {
+	raw, err := json.Marshal(Message{Role: "assistant", ToolCalls: []ToolCall{{Type: "function"}}})
+	require.NoError(t, err)
+	var wire map[string]interface{}
+	require.NoError(t, json.Unmarshal(raw, &wire))
+	content, ok := wire["content"]
+	require.True(t, ok)
+	assert.Equal(t, "", content)
+}
+
+func TestFunctionSchemaMarshalPreservesEmptyParameters(t *testing.T) {
+	raw, err := json.Marshal(FunctionSchema{Name: "get_current_time", Parameters: map[string]interface{}{}})
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"name":"get_current_time","parameters":{}}`, string(raw))
+}
 
 func TestAPIErrorImplementsErrorInterface(t *testing.T) {
 	e := &APIError{StatusCode: 400, Message: "bad"}

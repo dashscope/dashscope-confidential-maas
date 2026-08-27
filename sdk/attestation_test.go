@@ -23,6 +23,21 @@ import (
 	"github.com/dashscope/dashscope-confidential-maas/pkg/tdx"
 )
 
+// TestSupportedTDXVerifierDoesNotEagerlyCreateQuoteVerifier verifies package initialization does not bind PCCS configuration.
+func TestSupportedTDXVerifierDoesNotEagerlyCreateQuoteVerifier(t *testing.T) {
+	verifier, ok := supportedTEEVerifiers["TDX"].(*tdxVerifier)
+	require.True(t, ok)
+	assert.Nil(t, verifier.quoteVerifier)
+}
+
+// TestTDXVerifierLazilyCreatesQuoteVerifier verifies a details-only verifier fails safely when used for quote verification.
+func TestTDXVerifierLazilyCreatesQuoteVerifier(t *testing.T) {
+	_, err := (&tdxVerifier{}).verifyQuote(nil, nil, "")
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "quote verification failed")
+}
+
 // TestTDXVerifierValidateDebugDisabledRejectsDebugMode verifies key negotiation rejects debug TDX quotes.
 func TestTDXVerifierValidateDebugDisabledRejectsDebugMode(t *testing.T) {
 	var report tdx.TdReport10

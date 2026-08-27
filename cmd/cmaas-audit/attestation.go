@@ -69,6 +69,7 @@ func runAttestation(args []string, out io.Writer) error {
 	fs.SetOutput(io.Discard)
 	reportPath := fs.String("report", "", "report JSONL path")
 	requestID := fs.String("request-id", "", "request ID")
+	pccsURL := fs.String("pccs-url", "", "Intel PCS or compatible PCCS URL for TDX quote collateral retrieval")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -89,7 +90,7 @@ func runAttestation(args []string, out io.Writer) error {
 		return err
 	}
 
-	result, err := verifyAttestationBundle(*bundle)
+	result, err := verifyAttestationBundle(*bundle, *pccsURL)
 	if err != nil {
 		return err
 	}
@@ -98,7 +99,7 @@ func runAttestation(args []string, out io.Writer) error {
 	return nil
 }
 
-func verifyAttestationBundle(bundle attestation.AttestationBundle) (*attestationVerification, error) {
+func verifyAttestationBundle(bundle attestation.AttestationBundle, pccsURL string) (*attestationVerification, error) {
 	if bundle.ServerPublicKey == "" {
 		return nil, fmt.Errorf("missing server_public_key in attestation bundle")
 	}
@@ -108,7 +109,7 @@ func verifyAttestationBundle(bundle attestation.AttestationBundle) (*attestation
 	if strings.ToUpper(bundle.TEEType) != "TDX" {
 		return nil, fmt.Errorf("unsupported TEE type: %s", bundle.TEEType)
 	}
-	tdxResult, err := verifyTDXEvidence(bundle.Evidence, bundle.ServerPublicKey)
+	tdxResult, err := verifyTDXEvidence(bundle.Evidence, bundle.ServerPublicKey, pccsURL)
 	if err != nil {
 		return nil, fmt.Errorf("TEE verification failed: %w", err)
 	}
@@ -161,12 +162,12 @@ func printAttestationVerification(out io.Writer, input auditInput, result *attes
 	fmt.Fprintln(out, "Attestation verify: PASS")
 }
 
-func verifyTDXEvidence(evidence json.RawMessage, serverPubKeyPEM string) (*tdxEvidenceVerification, error) {
+func verifyTDXEvidence(evidence json.RawMessage, serverPubKeyPEM, pccsURL string) (*tdxEvidenceVerification, error) {
 	tdxEvidence, parsedQuote, quoteBytes, err := parseTDXEvidence(evidence)
 	if err != nil {
 		return nil, err
 	}
-	verifyResult, err := verifyTDXQuote(quoteBytes)
+	verifyResult, err := verifyTDXQuote(quoteBytes, pccsURL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to verify TDX quote: %w", err)
 	}
@@ -217,8 +218,8 @@ func parseTDXEvidence(evidence json.RawMessage) (*attestation.TdxEvidence, *tdx.
 	return &tdxEvidence, parsedQuote, quoteBytes, nil
 }
 
-func verifyTDXQuote(quoteBytes []byte) (*tdx.VerificationResult, error) {
-	verifier := tdx.NewQuoteVerifier("")
+func verifyTDXQuote(quoteBytes []byte, pccsURL string) (*tdx.VerificationResult, error) {
+	verifier := tdx.NewQuoteVerifier(pccsURL)
 	verifyResult, errType := verifier.VerifyQuote(quoteBytes)
 	if errType != tdx.SGX_QL_SUCCESS {
 		return nil, fmt.Errorf("quote verification failed: %v", errType)

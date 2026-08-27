@@ -20,10 +20,13 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -48,6 +51,32 @@ func TestExampleReportLoadsCMAASRuntimeManifest(t *testing.T) {
 	value, err := measurement.StringValue()
 	require.NoError(t, err)
 	assert.Equal(t, "sha256:d42f6e1b2aafb59383d0892824aebf5e0a2e27dad989a3fb26552a6e77e4be46", value)
+}
+
+// TestAttestationVerifyUsesConfiguredPCCSURL verifies the audit flag controls TDX collateral retrieval.
+func TestAttestationVerifyUsesConfiguredPCCSURL(t *testing.T) {
+	requestPath := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestPath <- r.URL.Path
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+
+	var out bytes.Buffer
+	err := runWithIO([]string{
+		"attestation", "verify",
+		"--report", filepath.Join("examples", "reports.jsonl"),
+		"--request-id", "d0e30a62-68ee-92fd-9b5b-00646ec26f02",
+		"--pccs-url", server.URL,
+	}, &out)
+
+	require.Error(t, err)
+	select {
+	case path := <-requestPath:
+		assert.True(t, strings.HasPrefix(path, "/sgx/certification/v4/"))
+	case <-time.After(time.Second):
+		require.Fail(t, "configured PCCS server did not receive a request")
+	}
 }
 
 // TestTransparencyLogListShowsExampleEntries verifies list reports locally recorded log service metadata without verification status.

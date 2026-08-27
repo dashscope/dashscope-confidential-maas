@@ -71,8 +71,68 @@ func TestNewClientOwnsTEEVerifier(t *testing.T) {
 	require.True(t, ok)
 	secondVerifier, ok := secondClient.teeVerifiers["TDX"].(*tdxVerifier)
 	require.True(t, ok)
+	require.NotNil(t, firstVerifier.quoteVerifier)
+	require.NotNil(t, secondVerifier.quoteVerifier)
 	assert.NotSame(t, firstVerifier, secondVerifier)
 	assert.NotSame(t, firstVerifier.quoteVerifier, secondVerifier.quoteVerifier)
+}
+
+// TestNewClientMergesGatewayExtraHeaders verifies options override environment headers by name.
+func TestNewClientMergesGatewayExtraHeaders(t *testing.T) {
+	t.Setenv(gatewayExtraHeadersEnv, "Authorization=Bearer environment-token,X-Environment=enabled,X-Shared=environment")
+	optionHeaders := http.Header{
+		"Authorization": {"Bearer option-token"},
+		"X-Option":      {"enabled"},
+		"X-Shared":      {"option"},
+	}
+	client, err := NewClient(&Options{
+		Endpoint:                  "https://example.com/api/v1/services",
+		APIKey:                    "test-api-key",
+		Model:                     "test-model",
+		GatewayExtraHeaders:       optionHeaders,
+		DisableTransparencyReport: true,
+	})
+	require.NoError(t, err)
+	defer client.Close()
+
+	assert.Equal(t, "Bearer option-token", client.gatewayExtraHeaders.Get("Authorization"))
+	assert.Equal(t, "enabled", client.gatewayExtraHeaders.Get("X-Environment"))
+	assert.Equal(t, "enabled", client.gatewayExtraHeaders.Get("X-Option"))
+	assert.Equal(t, "option", client.gatewayExtraHeaders.Get("X-Shared"))
+
+	optionHeaders.Set("Authorization", "Bearer mutated-token")
+	assert.Equal(t, "Bearer option-token", client.gatewayExtraHeaders.Get("Authorization"))
+	t.Setenv(gatewayExtraHeadersEnv, "Authorization=Bearer changed-environment-token")
+	assert.Equal(t, "Bearer option-token", client.gatewayExtraHeaders.Get("Authorization"))
+}
+
+// TestNewClientRejectsInvalidGatewayExtraHeaders verifies malformed environment and option headers fail early.
+func TestNewClientRejectsInvalidGatewayExtraHeaders(t *testing.T) {
+	t.Setenv(gatewayExtraHeadersEnv, "Authorization=top-secret%zz")
+	_, err := NewClient(&Options{Endpoint: "https://example.com/api/v1/services", APIKey: "key", Model: "model"})
+	require.Error(t, err)
+	assert.ErrorContains(t, err, gatewayExtraHeadersEnv)
+	assert.NotContains(t, err.Error(), "top-secret")
+
+	t.Setenv(gatewayExtraHeadersEnv, "")
+	_, err = NewClient(&Options{
+		Endpoint:            "https://example.com/api/v1/services",
+		APIKey:              "key",
+		Model:               "model",
+		GatewayExtraHeaders: http.Header{"Bad Header": {"value"}},
+	})
+	assert.ErrorContains(t, err, "GatewayExtraHeaders")
+
+	_, err = NewClient(&Options{
+		Endpoint: "https://example.com/api/v1/services",
+		APIKey:   "key",
+		Model:    "model",
+		GatewayExtraHeaders: http.Header{
+			"Authorization": {"Bearer first"},
+			"authorization": {"Bearer second"},
+		},
+	})
+	assert.ErrorContains(t, err, "duplicate HTTP header name")
 }
 
 // TestPubKeyCacheExpiry verifies cached public keys expire after their configured TTL.

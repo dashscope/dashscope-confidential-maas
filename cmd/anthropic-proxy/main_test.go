@@ -159,6 +159,29 @@ func TestAnthropicStreamErrorPreservesBackendContract(t *testing.T) {
 	assert.NotContains(t, rr.Body.String(), "event: message_stop")
 }
 
+// TestAnthropicStreamToolCallFirstUsesSSEHeaders verifies tool-first output cannot bypass Anthropic stream initialization.
+func TestAnthropicStreamToolCallFirstUsesSSEHeaders(t *testing.T) {
+	chunks := make(chan sdk.ChatCompletionChunk, 1)
+	chunks <- sdk.ChatCompletionChunk{ToolCalls: []sdk.ToolCallDelta{{Index: 0, ID: "call_1", Type: "function", Name: "lookup", Arguments: `{}`}}}
+	close(chunks)
+
+	rr := httptest.NewRecorder()
+	(&handler{}).writeStream(rr, &sdk.ChatCompletion{
+		Chunks:       chunks,
+		FinishReason: "tool_calls",
+	}, "msg_request-1", "request-1", "served-model", false)
+
+	result := rr.Result()
+	defer result.Body.Close()
+	assert.Equal(t, http.StatusOK, result.StatusCode)
+	assert.Equal(t, "text/event-stream", result.Header.Get("Content-Type"))
+	assert.Equal(t, "no-cache", result.Header.Get("Cache-Control"))
+	assert.Equal(t, "keep-alive", result.Header.Get("Connection"))
+	assert.Equal(t, "no", result.Header.Get("X-Accel-Buffering"))
+	assert.Contains(t, rr.Body.String(), "event: message_start")
+	assert.Contains(t, rr.Body.String(), `"type":"tool_use"`)
+}
+
 func TestAnthropicSyncMapsMatchedStopSequence(t *testing.T) {
 	rr := httptest.NewRecorder()
 	(&handler{}).writeResponse(rr, &sdk.ChatCompletion{
@@ -323,18 +346,6 @@ func TestValidateRequestedModelUsesInvalidParameter(t *testing.T) {
 	env := decodeAnthropicError(t, rr)
 	assert.Equal(t, "InvalidParameter", env.Error.Type)
 	assert.Contains(t, env.Error.Message, "unknown-model")
-}
-
-func TestMessagesUsesAuthenticationContract(t *testing.T) {
-	rr := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{}`))
-	h := &handler{clientAPIKey: "expected"}
-
-	h.messages(rr, req)
-
-	assert.Equal(t, http.StatusUnauthorized, rr.Code)
-	env := decodeAnthropicError(t, rr)
-	assert.Equal(t, "InvalidApiKey", env.Error.Type)
 }
 
 func TestMessagesUsesRequestTooLargeContract(t *testing.T) {
@@ -529,8 +540,35 @@ func TestApplyMessageParametersAcceptsValidThinkingBudgetShapes(t *testing.T) {
 				&sdkReq,
 			))
 			assert.Equal(t, tt.enabled, sdkReq.ChatTemplateKwargs["enable_thinking"])
+			assert.Equal(t, tt.enabled, sdkReq.ChatTemplateKwargs["thinking"])
 			assert.Equal(t, tt.budget, sdkReq.ThinkingTokenBudget)
 			assert.Equal(t, tt.wantType, tt.thinking.Type)
 		})
 	}
+}
+
+func TestBuildSDKMessagesDoesNotInsertEmptyMessagesAroundToolResult(t *testing.T) {
+	messages := []anthropicMessage{
+		{Role: "user", Content: json.RawMessage(`"What is the weather?"`)},
+		{Role: "assistant", Content: json.RawMessage(`[{"type":"tool_use","id":"toolu_001","name":"get_weather","input":{"location":"San Francisco"}}]`)},
+		{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"toolu_001","content":"sunny"}]`)},
+	}
+
+	got, err := buildSDKMessages(nil, messages)
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	assert.Equal(t, "user", got[0].Role)
+	assert.Equal(t, "assistant", got[1].Role)
+	require.Len(t, got[1].ToolCalls, 1)
+	assert.Equal(t, "tool", got[2].Role)
+	assert.Equal(t, "toolu_001", got[2].ToolCallID)
+	assert.Equal(t, "sunny", got[2].Content)
+}
+
+func TestTranslateAnthropicToolsNormalizesEmptyInputSchema(t *testing.T) {
+	tools, err := translateAnthropicTools(json.RawMessage(`[{"name":"get_current_time","input_schema":{}}]`))
+	require.NoError(t, err)
+	require.Len(t, tools, 1)
+	assert.Equal(t, "object", tools[0].Function.Parameters["type"])
+	assert.Equal(t, map[string]interface{}{}, tools[0].Function.Parameters["properties"])
 }

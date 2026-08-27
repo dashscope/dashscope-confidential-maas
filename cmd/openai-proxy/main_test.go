@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -1449,6 +1450,31 @@ func TestWriteStreamPreservesBackendToolCallFinishReason(t *testing.T) {
 	assert.Equal(t, "stop", *finishChunk.Choices[0].FinishReason)
 }
 
+// TestWriteStreamToolCallFirstUsesSSEHeaders verifies a tool-only first chunk commits the streaming response headers.
+func TestWriteStreamToolCallFirstUsesSSEHeaders(t *testing.T) {
+	chunks := make(chan sdk.ChatCompletionChunk, 1)
+	chunks <- sdk.ChatCompletionChunk{ToolCalls: []sdk.ToolCallDelta{{Index: 0, ID: "call_1", Type: "function", Name: "lookup", Arguments: `{}`}}}
+	close(chunks)
+
+	rr := httptest.NewRecorder()
+	(&handler{}).writeStream(rr, &sdk.ChatCompletion{
+		Chunks:        chunks,
+		FinishChoices: []sdk.ChatCompletionChoice{{Index: 0, FinishReason: "tool_calls"}},
+	}, "chatcmpl-test", 123, "main", false, false, false, false, nil)
+
+	result := rr.Result()
+	defer result.Body.Close()
+	assert.Equal(t, http.StatusOK, result.StatusCode)
+	assert.Equal(t, "text/event-stream; charset=utf-8", result.Header.Get("Content-Type"))
+	assert.Equal(t, "no-cache", result.Header.Get("Cache-Control"))
+	assert.Equal(t, "keep-alive", result.Header.Get("Connection"))
+	assert.Equal(t, "no", result.Header.Get("X-Accel-Buffering"))
+
+	events := streamDataEvents(rr.Body.String())
+	require.Len(t, events, 2)
+	assert.Contains(t, events[0], `"tool_calls"`)
+}
+
 // TestWriteStreamEmitsTextAndToolsFromOneChunk verifies one backend choice update is fully represented in OpenAI SSE output.
 func TestWriteStreamEmitsTextAndToolsFromOneChunk(t *testing.T) {
 	chunks := make(chan sdk.ChatCompletionChunk, 1)
@@ -1542,6 +1568,30 @@ func TestWriteStreamMapsLegacyFunctionCallFinishReason(t *testing.T) {
 	require.Len(t, finishChunk.Choices, 1)
 	require.NotNil(t, finishChunk.Choices[0].FinishReason)
 	assert.Equal(t, "function_call", *finishChunk.Choices[0].FinishReason)
+}
+
+// TestWriteStreamLegacyFunctionCallFirstUsesSSEHeaders verifies the legacy function-call path initializes the stream too.
+func TestWriteStreamLegacyFunctionCallFirstUsesSSEHeaders(t *testing.T) {
+	chunks := make(chan sdk.ChatCompletionChunk, 1)
+	chunks <- sdk.ChatCompletionChunk{ToolCalls: []sdk.ToolCallDelta{{Index: 0, ID: "call_1", Type: "function", Name: "lookup", Arguments: `{}`}}}
+	close(chunks)
+
+	rr := httptest.NewRecorder()
+	(&handler{}).writeStream(rr, &sdk.ChatCompletion{
+		Chunks:        chunks,
+		FinishChoices: []sdk.ChatCompletionChoice{{Index: 0, FinishReason: "tool_calls"}},
+	}, "chatcmpl-test", 123, "main", false, false, true, false, nil)
+
+	result := rr.Result()
+	defer result.Body.Close()
+	assert.Equal(t, "text/event-stream; charset=utf-8", result.Header.Get("Content-Type"))
+	assert.Equal(t, "no-cache", result.Header.Get("Cache-Control"))
+	assert.Equal(t, "keep-alive", result.Header.Get("Connection"))
+	assert.Equal(t, "no", result.Header.Get("X-Accel-Buffering"))
+
+	events := streamDataEvents(rr.Body.String())
+	require.Len(t, events, 2)
+	assert.Contains(t, events[0], `"function_call"`)
 }
 
 func TestWriteStreamToolChoiceNoneSuppressesToolFinishReason(t *testing.T) {
@@ -1645,6 +1695,215 @@ func TestWriteStreamHTTPErrorUsesGatewayRequestID(t *testing.T) {
 	assert.Equal(t, "gateway-request-id", env.RequestID)
 }
 
+func TestWriteStreamHTTPUsesRetriedGatewayRequestID(t *testing.T) {
+	chunks := make(chan sdk.ChatCompletionChunk)
+	completion := &sdk.ChatCompletion{
+		RequestID:    "initial-request-id",
+		Chunks:       chunks,
+		FinishReason: "stop",
+	}
+
+	go func() {
+		completion.RequestID = "retry-request-id"
+		chunks <- sdk.ChatCompletionChunk{Content: "hello"}
+		close(chunks)
+	}()
+
+	rr := httptest.NewRecorder()
+	(&handler{httpBackend: true}).writeStream(rr, completion, "chatcmpl-initial-request-id", 123, "main", false, false, false, false, nil)
+
+	events := streamDataEvents(rr.Body.String())
+	require.Len(t, events, 3)
+	for _, event := range events {
+		var chunk openAIChunk
+		require.NoError(t, json.Unmarshal([]byte(event), &chunk))
+		assert.Equal(t, "chatcmpl-retry-request-id", chunk.ID)
+	}
+}
+
+func TestWriteStreamHTTPUsesInitialGatewayRequestIDWithoutRecovery(t *testing.T) {
+	chunks := make(chan sdk.ChatCompletionChunk, 1)
+	chunks <- sdk.ChatCompletionChunk{Content: "hello"}
+	close(chunks)
+	completion := &sdk.ChatCompletion{
+		RequestID:    "gateway-request-id",
+		Chunks:       chunks,
+		FinishReason: "stop",
+	}
+
+	rr := httptest.NewRecorder()
+	(&handler{httpBackend: true}).writeStream(rr, completion, "chatcmpl-local-id", 123, "main", false, false, false, false, nil)
+
+	for _, event := range streamDataEvents(rr.Body.String()) {
+		var chunk openAIChunk
+		require.NoError(t, json.Unmarshal([]byte(event), &chunk))
+		assert.Equal(t, "chatcmpl-gateway-request-id", chunk.ID)
+	}
+}
+
+func TestWriteStreamWebSocketKeepsTaskResponseID(t *testing.T) {
+	chunks := make(chan sdk.ChatCompletionChunk, 1)
+	chunks <- sdk.ChatCompletionChunk{Content: "hello"}
+	close(chunks)
+	completion := &sdk.ChatCompletion{
+		RequestID:    "http-request-id-must-be-ignored",
+		Chunks:       chunks,
+		FinishReason: "stop",
+	}
+
+	rr := httptest.NewRecorder()
+	(&handler{}).writeStream(rr, completion, "chatcmpl-task-id", 123, "main", false, false, false, false, nil)
+
+	for _, event := range streamDataEvents(rr.Body.String()) {
+		var chunk openAIChunk
+		require.NoError(t, json.Unmarshal([]byte(event), &chunk))
+		assert.Equal(t, "chatcmpl-task-id", chunk.ID)
+	}
+}
+
+func TestWriteStreamHTTPErrorUsesRetriedGatewayRequestID(t *testing.T) {
+	chunks := make(chan sdk.ChatCompletionChunk)
+	completion := &sdk.ChatCompletion{
+		RequestID: "initial-request-id",
+		Chunks:    chunks,
+	}
+
+	go func() {
+		completion.RequestID = "retry-request-id"
+		completion.Error = &sdk.APIError{StatusCode: http.StatusInternalServerError, Message: "retry failed"}
+		close(chunks)
+	}()
+
+	rr := httptest.NewRecorder()
+	(&handler{httpBackend: true}).writeStream(rr, completion, "chatcmpl-initial-request-id", 123, "main", false, false, false, false, nil)
+
+	var env openAIErrorResponse
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &env))
+	assert.Equal(t, "chatcmpl-retry-request-id", env.ID)
+	assert.Equal(t, "retry-request-id", env.RequestID)
+}
+
+func TestWriteStreamHTTPErrorBeforeFirstChunkUsesErrorRequestID(t *testing.T) {
+	chunks := make(chan sdk.ChatCompletionChunk)
+	close(chunks)
+	completion := &sdk.ChatCompletion{
+		RequestID: "initial-request-id",
+		Chunks:    chunks,
+		Error: &sdk.APIError{
+			StatusCode: http.StatusBadGateway,
+			Message:    "retry stream failed to open",
+			RequestID:  "retry-request-id",
+		},
+	}
+
+	rr := httptest.NewRecorder()
+	(&handler{httpBackend: true}).writeStream(rr, completion, "chatcmpl-local-id", 123, "main", false, false, false, false, nil)
+
+	var env openAIErrorResponse
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &env))
+	assert.Equal(t, "chatcmpl-retry-request-id", env.ID)
+	assert.Equal(t, "retry-request-id", env.RequestID)
+}
+
+func TestWriteStreamHTTPEmptySuccessUsesLatestGatewayRequestID(t *testing.T) {
+	chunks := make(chan sdk.ChatCompletionChunk)
+	completion := &sdk.ChatCompletion{RequestID: "initial-request-id", Chunks: chunks}
+	go func() {
+		completion.RequestID = "retry-request-id"
+		close(chunks)
+	}()
+
+	rr := httptest.NewRecorder()
+	(&handler{httpBackend: true}).writeStream(rr, completion, "chatcmpl-local-id", 123, "main", false, false, false, false, nil)
+
+	events := streamDataEvents(rr.Body.String())
+	require.Len(t, events, 2)
+	for _, event := range events {
+		var chunk openAIChunk
+		require.NoError(t, json.Unmarshal([]byte(event), &chunk))
+		assert.Equal(t, "chatcmpl-retry-request-id", chunk.ID)
+	}
+}
+
+func TestWriteStreamHTTPErrorAfterChunkUsesRetriedGatewayRequestID(t *testing.T) {
+	chunks := make(chan sdk.ChatCompletionChunk)
+	completion := &sdk.ChatCompletion{
+		RequestID: "initial-request-id",
+		Chunks:    chunks,
+	}
+
+	go func() {
+		completion.RequestID = "retry-request-id"
+		chunks <- sdk.ChatCompletionChunk{Content: "partial"}
+		completion.Error = errors.New("stream reset")
+		close(chunks)
+	}()
+
+	rr := httptest.NewRecorder()
+	(&handler{httpBackend: true}).writeStream(rr, completion, "chatcmpl-initial-request-id", 123, "main", false, false, false, false, nil)
+
+	events := streamDataEvents(rr.Body.String())
+	require.Len(t, events, 3)
+	for _, event := range events {
+		var payload map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(event), &payload))
+		assert.Equal(t, "chatcmpl-retry-request-id", payload["id"])
+	}
+	var env openAIErrorResponse
+	require.NoError(t, json.Unmarshal([]byte(events[2]), &env))
+	assert.Equal(t, "retry-request-id", env.RequestID)
+}
+
+func TestWriteCompletionsStreamHTTPUsesRetriedGatewayRequestID(t *testing.T) {
+	chunks := make(chan sdk.ChatCompletionChunk)
+	completion := &sdk.ChatCompletion{
+		RequestID: "initial-request-id",
+		Chunks:    chunks,
+	}
+
+	go func() {
+		completion.RequestID = "retry-request-id"
+		chunks <- sdk.ChatCompletionChunk{Content: "hello"}
+		close(chunks)
+	}()
+
+	rr := httptest.NewRecorder()
+	(&handler{httpBackend: true}).writeCompletionsStream(rr, completion, "cmpl-initial-request-id", 123, "main")
+
+	events := streamDataEvents(rr.Body.String())
+	require.Len(t, events, 2)
+	for _, event := range events {
+		var chunk openAIChunk
+		require.NoError(t, json.Unmarshal([]byte(event), &chunk))
+		assert.Equal(t, "cmpl-retry-request-id", chunk.ID)
+	}
+}
+
+func TestWriteCompletionsStreamHTTPErrorAfterChunkUsesRetriedGatewayRequestID(t *testing.T) {
+	chunks := make(chan sdk.ChatCompletionChunk)
+	completion := &sdk.ChatCompletion{RequestID: "initial-request-id", Chunks: chunks}
+	go func() {
+		completion.RequestID = "retry-request-id"
+		chunks <- sdk.ChatCompletionChunk{Content: "partial"}
+		completion.Error = errors.New("stream reset")
+		close(chunks)
+	}()
+
+	rr := httptest.NewRecorder()
+	(&handler{httpBackend: true}).writeCompletionsStream(rr, completion, "cmpl-local-id", 123, "main")
+
+	events := streamDataEvents(rr.Body.String())
+	require.Len(t, events, 2)
+	for _, event := range events {
+		var payload map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(event), &payload))
+		assert.Equal(t, "cmpl-retry-request-id", payload["id"])
+	}
+	var env openAIErrorResponse
+	require.NoError(t, json.Unmarshal([]byte(events[1]), &env))
+	assert.Equal(t, "retry-request-id", env.RequestID)
+}
+
 // TestWriteCompletionsStreamErrorAfterFirstChunkStopsWithoutSuccess verifies legacy completions streams use the same terminal error behavior.
 func TestWriteCompletionsStreamErrorAfterFirstChunkStopsWithoutSuccess(t *testing.T) {
 	chunks := make(chan sdk.ChatCompletionChunk, 1)
@@ -1694,6 +1953,41 @@ func TestWriteStreamErrorAfterFirstChunkUsesOpenAIErrorEvent(t *testing.T) {
 	assert.Equal(t, "Throttling", env.Error.Code)
 	assert.Equal(t, "gateway-request-id", env.RequestID)
 	assert.NotContains(t, rr.Body.String(), `"finish_reason":"stop"`)
+}
+
+// TestWriteStreamErrorAfterToolCallUsesOpenAIErrorEvent verifies a tool-first stream remains in SSE mode when it later fails.
+func TestWriteStreamErrorAfterToolCallUsesOpenAIErrorEvent(t *testing.T) {
+	chunks := make(chan sdk.ChatCompletionChunk, 1)
+	chunks <- sdk.ChatCompletionChunk{ToolCalls: []sdk.ToolCallDelta{{Index: 0, ID: "call_1", Type: "function", Name: "lookup", Arguments: `{}`}}}
+	close(chunks)
+
+	completion := &sdk.ChatCompletion{
+		RequestID: "gateway-request-id",
+		Chunks:    chunks,
+		Error: &sdk.APIError{
+			StatusCode: http.StatusTooManyRequests,
+			Code:       "Throttling",
+			Message:    "rate limited",
+		},
+	}
+
+	rr := httptest.NewRecorder()
+	(&handler{httpBackend: true}).writeStream(rr, completion, "chatcmpl-test", 123, "main", false, false, false, false, nil)
+
+	result := rr.Result()
+	defer result.Body.Close()
+	assert.Equal(t, http.StatusOK, result.StatusCode)
+	assert.Equal(t, "text/event-stream; charset=utf-8", result.Header.Get("Content-Type"))
+	assert.Contains(t, rr.Body.String(), "data: [DONE]")
+
+	events := streamDataEvents(rr.Body.String())
+	require.Len(t, events, 2)
+	assert.Contains(t, events[0], `"tool_calls"`)
+	var env openAIErrorResponse
+	require.NoError(t, json.Unmarshal([]byte(events[1]), &env))
+	assert.Equal(t, "rate_limit_error", env.Error.Type)
+	assert.Equal(t, "Throttling", env.Error.Code)
+	assert.Equal(t, "gateway-request-id", env.RequestID)
 }
 
 func TestWriteOpenAIErrorModelStudioEnvelope4xx(t *testing.T) {

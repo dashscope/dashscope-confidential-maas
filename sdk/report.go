@@ -46,7 +46,7 @@ type TransparencyAuditRecord struct {
 	Timestamp                 time.Time `json:"timestamp"`
 	VerifiedAt                time.Time `json:"verified_at,omitzero"`
 	Model                     string    `json:"model"`
-	Prompt                    []Message `json:"prompt"`
+	Prompt                    []Message `json:"prompt,omitempty"`
 	Status                    string    `json:"status,omitempty"`
 	Error                     string    `json:"error,omitempty"`
 	AttestationFallbackUsed   bool      `json:"attestation_fallback_used,omitempty"`
@@ -264,8 +264,10 @@ func (c *Client) saveTransparencyReport(req *ChatCompletionRequest, completion *
 		RequestID: requestID,
 		Timestamp: time.Now(),
 		Model:     c.model,
-		Prompt:    messages,
 		Status:    "success",
+	}
+	if !c.noPromptInTransparencyReport {
+		record.Prompt = messages
 	}
 	if requestErr != nil {
 		record.Status = "failed"
