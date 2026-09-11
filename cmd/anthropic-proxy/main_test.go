@@ -16,8 +16,9 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
+	"fmt"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"io"
 	"log"
 	"net/http"
@@ -144,7 +145,7 @@ func TestAnthropicWriteSDKErrorPreservesBackendContract(t *testing.T) {
 
 func TestAnthropicStreamErrorPreservesBackendContract(t *testing.T) {
 	rr := httptest.NewRecorder()
-	h := &handler{httpBackend: true}
+	h := &handler{}
 	h.writeStream(rr, &sdk.ChatCompletion{
 		Error: &sdk.APIError{
 			StatusCode: http.StatusTooManyRequests,
@@ -335,17 +336,6 @@ func TestAnthropicDoesNotMapMatchedStopTokenIDToSequence(t *testing.T) {
 	require.NotNil(t, resp.StopReason)
 	assert.Equal(t, "end_turn", *resp.StopReason)
 	assert.Nil(t, resp.StopSequence)
-}
-
-func TestValidateRequestedModelUsesInvalidParameter(t *testing.T) {
-	rr := httptest.NewRecorder()
-	h := &handler{model: "served-model"}
-
-	assert.False(t, h.validateRequestedModel(rr, "unknown-model"))
-	assert.Equal(t, http.StatusBadRequest, rr.Code)
-	env := decodeAnthropicError(t, rr)
-	assert.Equal(t, "InvalidParameter", env.Error.Type)
-	assert.Contains(t, env.Error.Message, "unknown-model")
 }
 
 func TestMessagesUsesRequestTooLargeContract(t *testing.T) {
@@ -571,4 +561,139 @@ func TestTranslateAnthropicToolsNormalizesEmptyInputSchema(t *testing.T) {
 	require.Len(t, tools, 1)
 	assert.Equal(t, "object", tools[0].Function.Parameters["type"])
 	assert.Equal(t, map[string]interface{}{}, tools[0].Function.Parameters["properties"])
+}
+
+// TestRequestsForwardModel checks the model sent by each handler, stopping at key negotiation.
+func TestRequestsForwardModel(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Model string `json:"model"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"code": "AccessDenied", "message": request.Model, "request_id": "gateway-id",
+		})
+	}))
+	t.Cleanup(server.Close)
+	mgr, err := sdk.NewSessionManager(&sdk.SessionManagerOptions{
+		Options: sdk.Options{
+			Endpoint: server.URL + "/api/v1/services", APIKey: "test-only",
+			DisableTransparencyReport: true,
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { mgr.Close() })
+	for _, tc := range []struct {
+		name                   string
+		models                 []string
+		alias, requested, want string
+	}{
+		{name: "no configuration", requested: "C", want: "C"},
+		{name: "outside single model", models: []string{"A"}, requested: "C", want: "C"},
+		{name: "outside model list", models: []string{"A", "B"}, requested: "C", want: "C"},
+		{name: "alias", models: []string{"A"}, alias: "alias-A", requested: "alias-A", want: "A"},
+		{name: "real alias target", models: []string{"A"}, alias: "alias-A", requested: "A", want: "A"},
+		{name: "outside alias", models: []string{"A"}, alias: "alias-A", requested: "C", want: "C"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &handler{manager: mgr, models: tc.models, servedModelName: tc.alias}
+			body := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hello"}],"max_tokens":16}`, tc.requested)
+			req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			require.Equal(t, http.StatusForbidden, rr.Code, rr.Body.String())
+			var response struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+				RequestID string `json:"request_id"`
+			}
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &response))
+			assert.Equal(t, tc.want, response.Error.Message)
+			assert.Equal(t, "gateway-id", response.RequestID)
+
+		})
+	}
+}
+
+// TestParseModelNames covers comma lists, trimming, deduplication, and empty entries.
+func TestParseModelNames(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  []string
+	}{
+		{"A", []string{"A"}},
+		{" A, B,A ", []string{"A", "B"}},
+		{"", nil}, {" ", nil}, {"A,", nil}, {",A", nil}, {"A,,B", nil},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			got, err := parseModelNames(tc.input)
+			if tc.want == nil {
+				require.ErrorContains(t, err, "empty model IDs")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestStaticModelLists covers both paths, empty arrays, multiple models, and alias presentation.
+func TestStaticModelLists(t *testing.T) {
+	for _, tc := range []struct {
+		h    handler
+		want []string
+	}{
+		{},
+		{h: handler{models: []string{"A"}}, want: []string{"A"}},
+		{h: handler{models: []string{"A", "B"}}, want: []string{"A", "B"}},
+		{h: handler{models: []string{"A"}, servedModelName: "alias"}, want: []string{"alias"}},
+	} {
+		for _, path := range []string{"/v1/models", "/models"} {
+			rr := httptest.NewRecorder()
+			tc.h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
+			require.Equal(t, http.StatusOK, rr.Code)
+			var resp struct {
+				Data []struct {
+					ID string `json:"id"`
+				} `json:"data"`
+				FirstID *string `json:"first_id"`
+				LastID  *string `json:"last_id"`
+			}
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &resp))
+			require.NotNil(t, resp.Data)
+			require.Len(t, resp.Data, len(tc.want))
+			for i, name := range tc.want {
+				assert.Equal(t, name, resp.Data[i].ID)
+			}
+			if len(tc.want) == 0 {
+				assert.Nil(t, resp.FirstID)
+				assert.Nil(t, resp.LastID)
+			} else {
+				require.NotNil(t, resp.FirstID)
+				require.NotNil(t, resp.LastID)
+				assert.Equal(t, tc.want[0], *resp.FirstID)
+				assert.Equal(t, tc.want[len(tc.want)-1], *resp.LastID)
+			}
+
+		}
+	}
+}
+
+// TestRequestsRejectEmptyModel checks every inference entry point before any backend call.
+func TestRequestsRejectEmptyModel(t *testing.T) {
+	for _, value := range []string{"", "   "} {
+		body := fmt.Sprintf(`{"model":%q,"stream":%t,"messages":[{"role":"user","content":"hello"}],"max_tokens":16}`, value, false)
+		rr := httptest.NewRecorder()
+		(&handler{}).ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+		assert.Equal(t, http.StatusBadRequest, rr.Code)
+		env := decodeAnthropicError(t, rr)
+		assert.Equal(t, "InvalidParameter", env.Error.Type)
+		assert.Equal(t, "model must be a non-empty string", env.Error.Message)
+	}
 }

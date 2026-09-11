@@ -15,8 +15,8 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"log"
 	"net/http"
 	"reflect"
@@ -510,7 +510,7 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 			break
 		}
 		// The first chunk synchronizes RequestID with the SDK.
-		if h.httpBackend && !streamStarted && completion.RequestID != "" {
+		if !streamStarted && completion.RequestID != "" {
 			id = "chatcmpl-" + completion.RequestID
 		}
 		reasoning := chunk.ReasoningContent
@@ -549,19 +549,14 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 		}
 	}
 	// Channel close synchronizes the final RequestID and Error.
-	if h.httpBackend && !streamStarted && completion.RequestID != "" {
+	if !streamStarted && completion.RequestID != "" {
 		id = "chatcmpl-" + completion.RequestID
 	}
 
 	// Check for streaming error
 	if completion.Error != nil {
-		requestID := completion.TaskID
-		if h.httpBackend {
-			requestID = completion.RequestID
-			log.Printf("[WARN] streaming error id=%s request_id=%s error=%v", id, requestID, completion.Error)
-		} else {
-			log.Printf("[WARN] streaming error id=%s task_id=%s error=%v", id, requestID, completion.Error)
-		}
+		requestID := completion.RequestID
+		log.Printf("[WARN] streaming error id=%s request_id=%s error=%v", id, requestID, completion.Error)
 		if !streamStarted {
 			writeSDKError(w, completion.Error, requestID)
 			return
@@ -701,7 +696,7 @@ func (h *handler) writeCompletionsStream(w http.ResponseWriter, completion *sdk.
 
 	// Content chunks from SDK (no role chunk for completions API)
 	for chunk := range completion.Chunks {
-		if h.httpBackend && !streamStarted && completion.RequestID != "" {
+		if !streamStarted && completion.RequestID != "" {
 			id = "cmpl-" + completion.RequestID
 		}
 		if chunk.Content == "" {
@@ -718,19 +713,14 @@ func (h *handler) writeCompletionsStream(w http.ResponseWriter, completion *sdk.
 		}
 		writeChunk(contentChunk)
 	}
-	if h.httpBackend && !streamStarted && completion.RequestID != "" {
+	if !streamStarted && completion.RequestID != "" {
 		id = "cmpl-" + completion.RequestID
 	}
 
 	// Check for streaming error
 	if completion.Error != nil {
-		requestID := completion.TaskID
-		if h.httpBackend {
-			requestID = completion.RequestID
-			log.Printf("[WARN] streaming error id=%s request_id=%s error=%v", id, requestID, completion.Error)
-		} else {
-			log.Printf("[WARN] streaming error id=%s task_id=%s error=%v", id, requestID, completion.Error)
-		}
+		requestID := completion.RequestID
+		log.Printf("[WARN] streaming error id=%s request_id=%s error=%v", id, requestID, completion.Error)
 		if !streamStarted {
 			writeSDKError(w, completion.Error, requestID)
 		} else {

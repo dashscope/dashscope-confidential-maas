@@ -26,8 +26,8 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"log"
 	"os"
 	"strings"

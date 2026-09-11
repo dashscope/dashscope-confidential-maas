@@ -18,8 +18,8 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"strconv"
 
 	"github.com/dashscope/dashscope-confidential-maas/pkg/attestation"

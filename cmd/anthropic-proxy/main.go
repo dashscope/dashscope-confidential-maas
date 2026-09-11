@@ -21,9 +21,8 @@
 //	export DASHSCOPE_API_KEY=<your-api-key>
 //	./anthropic-proxy \
 //	    --endpoint https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services \
-//	    --model <model-name> \
 //	    --listen 127.0.0.1:8080 \
-//	    --workers 32
+//	    --sessions-per-model 8192
 //
 // Then point any Anthropic-SDK client at http://localhost:8080:
 //
@@ -35,17 +34,16 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"hash/fnv"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"io"
 	"log"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/dashscope/dashscope-confidential-maas/sdk"
@@ -356,77 +354,12 @@ func validateMessagesRequestFields(body []byte) error {
 	return nil
 }
 
-// ---- Client pool ----
-
-type pool struct {
-	clients   []*sdk.Client
-	available chan *sdk.Client
-	http      bool
-	next      atomic.Uint64
-}
-
-func newPool(n int, opts *sdk.Options) (*pool, error) {
-	if n <= 0 {
-		return nil, fmt.Errorf("workers must be positive")
-	}
-	p := &pool{
-		clients: make([]*sdk.Client, 0, n),
-		http:    strings.HasPrefix(opts.Endpoint, "http://") || strings.HasPrefix(opts.Endpoint, "https://"),
-	}
-	if !p.http {
-		p.available = make(chan *sdk.Client, n)
-	}
-	for i := 0; i < n; i++ {
-		c, err := sdk.NewClient(opts)
-		if err != nil {
-			p.close()
-			return nil, fmt.Errorf("failed to create client %d: %w", i, err)
-		}
-		p.clients = append(p.clients, c)
-		if p.available != nil {
-			p.available <- c
-		}
-	}
-	return p, nil
-}
-
-func (p *pool) acquire(ctx context.Context, affinityKey string) (*sdk.Client, error) {
-	if p.http {
-		if affinityKey != "" {
-			hash := fnv.New64a()
-			_, _ = hash.Write([]byte(affinityKey))
-			return p.clients[hash.Sum64()%uint64(len(p.clients))], nil
-		}
-		index := p.next.Add(1) - 1
-		return p.clients[index%uint64(len(p.clients))], nil
-	}
-	select {
-	case client := <-p.available:
-		return client, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
-func (p *pool) release(c *sdk.Client) {
-	if c != nil && p.available != nil {
-		p.available <- c
-	}
-}
-
-func (p *pool) close() {
-	for _, c := range p.clients {
-		_ = c.Close()
-	}
-}
-
 // ---- HTTP handler ----
 
 type handler struct {
-	pool            *pool
-	model           string
+	manager         *sdk.SessionManager
+	models          []string
 	servedModelName string
-	httpBackend     bool
 	inferenceSlots  chan struct{}
 }
 
@@ -492,24 +425,33 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// listModels is a static compatibility list, not a catalog or allowlist.
+// Deprecated: /v1/models and /models will be removed in v0.4.0.
 func (h *handler) listModels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeAnthropicError(w, http.StatusMethodNotAllowed, "", "method not allowed", "")
 		return
 	}
-	model := h.effectiveServedModelName()
+	names := h.models
+	if h.servedModelName != "" {
+		names = []string{h.servedModelName}
+	}
+	data := make([]map[string]interface{}, 0, len(names))
+	for _, model := range names {
+		data = append(data, map[string]interface{}{
+			"type": "model", "id": model, "display_name": model,
+			"created_at": "1970-01-01T00:00:00Z",
+		})
+	}
+	var firstID, lastID interface{}
+	if len(names) > 0 {
+		firstID, lastID = names[0], names[len(names)-1]
+	}
 	resp := map[string]interface{}{
-		"data": []map[string]interface{}{
-			{
-				"type":         "model",
-				"id":           model,
-				"display_name": model,
-				"created_at":   time.Now().UTC().Format(time.RFC3339),
-			},
-		},
+		"data":     data,
 		"has_more": false,
-		"first_id": model,
-		"last_id":  model,
+		"first_id": firstID,
+		"last_id":  lastID,
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
@@ -528,13 +470,6 @@ func jsonUnmarshalMessage(err error) string {
 		}
 	}
 	return "Request body format invalid"
-}
-
-func (h *handler) effectiveServedModelName() string {
-	if h.servedModelName != "" {
-		return h.servedModelName
-	}
-	return h.model
 }
 
 func (h *handler) acquireInferenceSlot(w http.ResponseWriter, requestID string) bool {
@@ -556,12 +491,19 @@ func (h *handler) releaseInferenceSlot() {
 	}
 }
 
+// backendModel preserves the explicit legacy alias and passes other model IDs through.
+func (h *handler) backendModel(requested string) string {
+	if h.servedModelName != "" && requested == h.servedModelName {
+		return h.models[0]
+	}
+	return requested
+}
+
 func (h *handler) validateRequestedModel(w http.ResponseWriter, requested string) bool {
-	model := h.effectiveServedModelName()
-	if requested == model {
+	if strings.TrimSpace(requested) != "" {
 		return true
 	}
-	writeAnthropicError(w, http.StatusBadRequest, "InvalidParameter", fmt.Sprintf("The model `%s` does not exist or you do not have access to it.", requested), "")
+	writeAnthropicError(w, http.StatusBadRequest, "InvalidParameter", "model must be a non-empty string", "")
 	return false
 }
 
@@ -647,12 +589,7 @@ func (h *handler) messages(w http.ResponseWriter, r *http.Request) {
 	requestID := uuid.New().String()
 	localRequestID := requestID
 	respID := "msg_" + requestID
-	sdkRequestID := requestID
-	if h.httpBackend {
-		sdkRequestID = ""
-	}
 	sdkReq := &sdk.ChatCompletionRequest{
-		RequestID: sdkRequestID,
 		Messages:  msgs,
 		Stream:    req.Stream,
 		MaxTokens: sdk.Int(req.MaxTokens),
@@ -666,36 +603,27 @@ func (h *handler) messages(w http.ResponseWriter, r *http.Request) {
 	}
 	defer h.releaseInferenceSlot()
 
-	responseModel := h.effectiveServedModelName()
+	responseModel := req.Model
+	backendModel := h.backendModel(req.Model)
 	requestStartedAt := time.Now()
-	log.Printf("[INFO] request started local_request_id=%q id=%s endpoint=/v1/messages stream=%t backend_model=%q served_model_name=%q", localRequestID, respID, req.Stream, h.model, responseModel)
+	log.Printf("[INFO] request started local_request_id=%q endpoint=/v1/messages stream=%t backend_model=%q served_model_name=%q", localRequestID, req.Stream, backendModel, responseModel)
 
 	ctx := r.Context()
-	client, err := h.pool.acquire(ctx, r.Header.Get(cmaasProxyAffinityHeader))
+	completion, err := h.manager.Chat(ctx, backendModel, r.Header, sdkReq)
 	if err != nil {
-		log.Printf("[WARN] request failed local_request_id=%q id=%s phase=worker_acquire duration_ms=%d error=%v", localRequestID, respID, time.Since(requestStartedAt).Milliseconds(), err)
-		return
-	}
-	defer h.pool.release(client)
-
-	completion, err := client.Chat(ctx, sdkReq)
-	if err != nil {
-		log.Printf("[WARN] request failed local_request_id=%q id=%s request_id=%s task_id=%s phase=client_chat duration_ms=%d error=%v", localRequestID, respID, sdk.RequestIDFromError(err), sdkReq.RequestID, time.Since(requestStartedAt).Milliseconds(), err)
+		log.Printf("[WARN] request failed local_request_id=%q request_id=%s phase=manager_chat duration_ms=%d error=%v", localRequestID, sdk.RequestIDFromError(err), time.Since(requestStartedAt).Milliseconds(), err)
 		writeSDKError(w, err, requestID)
 		return
 	}
 	backendRequestID := completion.TaskID
-	if h.httpBackend {
+	if req.Stream {
+		backendRequestID = completion.InitialRequestID
+	} else {
 		backendRequestID = completion.RequestID
 	}
 	if backendRequestID != "" {
 		respID = "msg_" + backendRequestID
 		requestID = backendRequestID
-	}
-	if h.httpBackend {
-		log.Printf("[INFO] cmaas request mapped local_request_id=%q id=%s request_id=%s stream=%t", localRequestID, respID, backendRequestID, req.Stream)
-	} else {
-		log.Printf("[INFO] cmaas request mapped local_request_id=%q id=%s task_id=%s stream=%t", localRequestID, respID, completion.TaskID, req.Stream)
 	}
 
 	// When the client sent tool_choice="none", defend against a backend
@@ -707,7 +635,11 @@ func (h *handler) messages(w http.ResponseWriter, r *http.Request) {
 	} else {
 		h.writeResponse(w, completion, respID, requestID, responseModel, toolChoiceNone)
 	}
-	log.Printf("[INFO] request finished local_request_id=%q id=%s request_id=%s task_id=%s stream=%t context_error=%v stream_error=%v duration_ms=%d", localRequestID, respID, completion.RequestID, completion.TaskID, req.Stream, ctx.Err(), completion.Error, time.Since(requestStartedAt).Milliseconds())
+	cached := sdk.CachedTokensFromUsage(completion.Usage)
+	log.Printf("[INFO] request finished local_request_id=%q request_id=%s stream=%t duration_ms=%d prompt_tokens=%d completion_tokens=%d cached_tokens=%d cache_hit_pct=%s context_error=%v stream_error=%v",
+		localRequestID, completion.RequestID, req.Stream, time.Since(requestStartedAt).Milliseconds(),
+		completion.Usage.PromptTokens, completion.Usage.CompletionTokens, cached, sdk.CacheHitPct(cached, completion.Usage.PromptTokens),
+		ctx.Err(), completion.Error)
 }
 
 // isToolChoiceNone returns true when the serialized tool_choice value is
@@ -1618,14 +1550,10 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 	}
 
 	if completion.Error != nil {
-		if h.httpBackend {
-			if completion.RequestID != "" {
-				requestID = completion.RequestID
-			}
-			log.Printf("[WARN] streaming error id=%s request_id=%s error=%v", id, requestID, completion.Error)
-		} else {
-			log.Printf("[WARN] streaming error id=%s task_id=%s error=%v", id, completion.TaskID, completion.Error)
+		if completion.RequestID != "" {
+			requestID = completion.RequestID
 		}
+		log.Printf("[WARN] streaming error id=%s request_id=%s error=%v", id, requestID, completion.Error)
 		closeCurrentBlock()
 		_, errType, message, requestID := anthropicSDKErrorDetails(completion.Error, requestID)
 		writeEvent("error", map[string]any{
@@ -1725,12 +1653,39 @@ func anthropicSDKErrorDetails(err error, requestID string) (int, string, string,
 
 // ---- main ----
 
+// parseModelNames parses the deprecated static list; it never restricts request models.
+func parseModelNames(value string) ([]string, error) {
+	var models []string
+	for _, name := range strings.Split(value, ",") {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return nil, fmt.Errorf("--model must not contain empty model IDs")
+		}
+		if !slices.Contains(models, name) {
+			models = append(models, name)
+		}
+	}
+	return models, nil
+}
+
 func main() {
 	endpoint := flag.String("endpoint", "", "Model Studio gateway endpoint (required)")
-	model := flag.String("model", "", "Model name (required)")
-	servedModelName := flag.String("served-model-name", "", "Served model name exposed to API clients (defaults to --model)")
+	var models []string
+	modelSpecified := false
+	flag.Func("model", "Deprecated: removed in v0.4.0. Optional comma-separated model IDs for the static model list; does not restrict requests. Specify only once.", func(value string) error {
+		if modelSpecified {
+			return fmt.Errorf("--model may only be specified once; separate model IDs with commas")
+		}
+		modelSpecified = true
+		var err error
+		models, err = parseModelNames(value)
+		return err
+	})
+	servedModelName := flag.String("served-model-name", "", "Deprecated: removed in v0.4.0. Legacy alias for exactly one --model; other request model IDs pass through unchanged.")
 	listen := flag.String("listen", "127.0.0.1:8080", "HTTP listen address (use a non-loopback address explicitly for remote access)")
-	workers := flag.Int("workers", 32, "Number of CMaaS clients and sticky backend paths")
+	sessionsPerModel := flag.Int("sessions-per-model", 8192, "Maximum cached sessions per model (LRU eviction)")
+	sessionTTL := flag.Duration("session-ttl", 480*time.Second, "Idle session TTL")
+	flag.Int("workers", 0, "Deprecated: ignored; removed in v0.4.0. Session management is automatic.")
 	maxConcurrency := flag.Int("max-concurrency", 0, "Maximum concurrent HTTP-backend requests (0 = unlimited)")
 	cacheTTL := flag.Duration("cache-ttl", 12*time.Hour, "Public key cache TTL (set 0 to disable)")
 	transparencyReportDir := flag.String("transparency-report-dir", "", "Directory for local transparency reports (default: OS-specific)")
@@ -1740,12 +1695,27 @@ func main() {
 	if *endpoint == "" {
 		log.Fatal("endpoint flag is required")
 	}
-	if *model == "" {
-		log.Fatal("model flag is required")
+	if *servedModelName != "" {
+		if strings.TrimSpace(*servedModelName) == "" {
+			log.Fatal("--served-model-name must not be blank")
+		}
+		if len(models) != 1 {
+			log.Fatal("--served-model-name requires exactly one model ID in --model")
+		}
 	}
 	if *maxConcurrency < 0 {
 		log.Fatal("max-concurrency must not be negative")
 	}
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "model":
+			log.Print("[WARN] --model is deprecated and will be removed in v0.4.0; it only configures the static model list and legacy alias target, not model admission. Requests may use other real CMaaS model IDs.")
+		case "served-model-name":
+			log.Print("[WARN] --served-model-name is deprecated and will be removed in v0.4.0; move alias mapping to the caller or AI gateway before upgrading.")
+		case "workers":
+			log.Print("[WARN] --workers is deprecated, ignored, and will be removed in v0.4.0. Session management is automatic; --sessions-per-model controls cached session capacity and --max-concurrency controls request concurrency, neither is an equivalent replacement.")
+		}
+	})
 
 	apiKey := os.Getenv("DASHSCOPE_API_KEY")
 	if apiKey == "" {
@@ -1764,31 +1734,29 @@ func main() {
 		ttl = -1
 	}
 
-	opts := &sdk.Options{
-		Endpoint:                     *endpoint,
-		APIKey:                       apiKey,
-		Model:                        *model,
-		PubKeyCacheTTL:               ttl,
-		TransparencyReportDir:        *transparencyReportDir,
-		NoPromptInTransparencyReport: *noPromptInTransparencyReport,
-		AllowAttestationFallback:     allowAttestationFallback,
-	}
-
-	log.Printf("Creating pool of %d CMaaS client sessions...", *workers)
-	p, err := newPool(*workers, opts)
+	mgr, err := sdk.NewSessionManager(&sdk.SessionManagerOptions{
+		Options: sdk.Options{
+			Endpoint:                     *endpoint,
+			APIKey:                       apiKey,
+			PubKeyCacheTTL:               ttl,
+			TransparencyReportDir:        *transparencyReportDir,
+			NoPromptInTransparencyReport: *noPromptInTransparencyReport,
+			AllowAttestationFallback:     allowAttestationFallback,
+		},
+		SessionsPerModel: *sessionsPerModel,
+		SessionTTL:       *sessionTTL,
+	})
 	if err != nil {
-		log.Fatalf("Failed to create client pool: %v", err)
+		log.Fatalf("Failed to create session manager: %v", err)
 	}
-	defer p.close()
+	defer mgr.Close()
 
-	httpBackend := strings.HasPrefix(*endpoint, "http://") || strings.HasPrefix(*endpoint, "https://")
 	h := &handler{
-		pool:            p,
-		model:           *model,
+		manager:         mgr,
+		models:          models,
 		servedModelName: *servedModelName,
-		httpBackend:     httpBackend,
 	}
-	if httpBackend && *maxConcurrency > 0 {
+	if *maxConcurrency > 0 {
 		h.inferenceSlots = make(chan struct{}, *maxConcurrency)
 	}
 
@@ -1796,18 +1764,18 @@ func main() {
 		Addr:         *listen,
 		Handler:      h,
 		ReadTimeout:  5 * time.Minute,
-		WriteTimeout: 0, // SSE streams may legitimately run longer than a fixed write deadline.
+		WriteTimeout: 0,
 		IdleTimeout:  2 * time.Minute,
 	}
 
-	log.Printf("Anthropic-compatible proxy listening on %s (workers=%d, max_concurrency=%d)", *listen, *workers, cap(h.inferenceSlots))
-	log.Printf("CMaaS backend endpoint=%s model=%q served_model_name=%q transport_http=%t", *endpoint, *model, h.effectiveServedModelName(), httpBackend)
+	log.Printf("Anthropic-compatible proxy listening on %s (sessions_per_model=%d, session_ttl=%s, max_concurrency=%d)", *listen, *sessionsPerModel, *sessionTTL, cap(h.inferenceSlots))
+	log.Printf("CMaaS backend endpoint=%s (dynamic models)", *endpoint)
 	log.Printf("  POST /v1/messages")
-	log.Printf("  GET  /v1/models")
+	log.Printf("  GET  /v1/models (deprecated; removed in v0.4.0; static configured list only)")
 	log.Printf("")
 	log.Printf("Example (Anthropic Python SDK):")
 	log.Printf("  client = anthropic.Anthropic(base_url=\"http://%s\", api_key=\"ignored\")", *listen)
-	log.Printf("  client.messages.create(model=%q, max_tokens=64,", h.effectiveServedModelName())
+	log.Printf("  client.messages.create(model=\"<real-cmaas-model-id>\", max_tokens=64,")
 	log.Printf("      messages=[{\"role\":\"user\",\"content\":\"hello\"}])")
 	log.Printf("")
 

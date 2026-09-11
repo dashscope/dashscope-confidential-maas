@@ -236,7 +236,11 @@ func (w *reportWriter) Close() error {
 
 // saveTransparencyReport persists the final outcome of one Chat call.
 func (c *Client) saveTransparencyReport(req *ChatCompletionRequest, completion *ChatCompletion, requestErr error) error {
-	if c.reportWriter == nil {
+	return writeTransparencyReport(c.reportWriter, c.teeVerifiers, c.model, isHTTPEndpoint(c.endpoint), c.noPromptInTransparencyReport, req, completion, requestErr)
+}
+
+func writeTransparencyReport(w *reportWriter, teeVerifiers map[string]teeVerifier, model string, httpEndpoint bool, noPromptInReport bool, req *ChatCompletionRequest, completion *ChatCompletion, requestErr error) error {
+	if w == nil {
 		return nil
 	}
 
@@ -256,17 +260,17 @@ func (c *Client) saveTransparencyReport(req *ChatCompletionRequest, completion *
 	if errorRequestID := RequestIDFromError(requestErr); errorRequestID != "" {
 		requestID = errorRequestID
 	}
-	if requestID == "" && !isHTTPEndpoint(c.endpoint) {
+	if requestID == "" && !httpEndpoint {
 		requestID = req.RequestID
 	}
 
 	record := &TransparencyAuditRecord{
 		RequestID: requestID,
 		Timestamp: time.Now(),
-		Model:     c.model,
+		Model:     model,
 		Status:    "success",
 	}
-	if !c.noPromptInTransparencyReport {
+	if !noPromptInReport {
 		record.Prompt = messages
 	}
 	if requestErr != nil {
@@ -277,7 +281,7 @@ func (c *Client) saveTransparencyReport(req *ChatCompletionRequest, completion *
 	var materialErr error
 	if attest != nil {
 		bundle := attest.Bundle
-		if v, ok := c.teeVerifiers[attest.Bundle.TEEType]; ok {
+		if v, ok := teeVerifiers[attest.Bundle.TEEType]; ok {
 			if details, err := v.ExtractDetails(attest.Bundle.Evidence); err == nil {
 				bundle.Evidence = enrichEvidence(attest.Bundle.Evidence, details)
 			}
@@ -291,7 +295,7 @@ func (c *Client) saveTransparencyReport(req *ChatCompletionRequest, completion *
 		record.ServerPublicKey = bundle.ServerPublicKey
 		record.EphemeralKeyShare = bundle.EphemeralKeyShare
 		record.Signature = bundle.Signature
-		record.AttestationMaterialID, materialErr = c.reportWriter.WriteAttestationMaterial(&AttestationMaterial{
+		record.AttestationMaterialID, materialErr = w.WriteAttestationMaterial(&AttestationMaterial{
 			TEEType:      bundle.TEEType,
 			Evidence:     bundle.Evidence,
 			Transparency: bundle.Transparency,
@@ -301,7 +305,7 @@ func (c *Client) saveTransparencyReport(req *ChatCompletionRequest, completion *
 		}
 	}
 
-	if err := c.reportWriter.Write(record); err != nil {
+	if err := w.Write(record); err != nil {
 		log.Printf("[WARN] transparency report write failed request_id=%s error=%v", requestID, err)
 		return err
 	}

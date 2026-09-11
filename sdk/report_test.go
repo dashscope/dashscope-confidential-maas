@@ -214,6 +214,7 @@ func TestSaveTransparencyReportStoresReusableMaterial(t *testing.T) {
 
 // TestSaveTransparencyReportOmitsPromptWhenDisabled verifies prompt suppression preserves audit metadata and attestation materials.
 func TestSaveTransparencyReportOmitsPromptWhenDisabled(t *testing.T) {
+	// Excluding prompts must also exclude reasoning history from local audit files.
 	dir := t.TempDir()
 	client, err := NewClient(&Options{
 		Endpoint:                     "https://example.com/api/v1/services",
@@ -234,7 +235,7 @@ func TestSaveTransparencyReportOmitsPromptWhenDisabled(t *testing.T) {
 		},
 	}
 	err = client.saveTransparencyReport(
-		&ChatCompletionRequest{Messages: []Message{{Role: "user", Content: "secret prompt"}}},
+		&ChatCompletionRequest{Messages: []Message{{Role: "user", Content: "secret prompt"}, {Role: "assistant", ReasoningContent: "secret reasoning history"}}},
 		&ChatCompletion{TaskID: "req-no-prompt", Attestation: attest},
 		nil,
 	)
@@ -249,6 +250,7 @@ func TestSaveTransparencyReportOmitsPromptWhenDisabled(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(string(data))), &raw))
 	assert.NotContains(t, raw, "prompt")
 	assert.NotContains(t, string(data), "secret prompt")
+	assert.NotContains(t, string(data), "secret reasoning history")
 	assert.Equal(t, "req-no-prompt", record.RequestID)
 	assert.Equal(t, "model", record.Model)
 	assert.Equal(t, "success", record.Status)

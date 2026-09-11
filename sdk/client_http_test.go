@@ -17,9 +17,9 @@ package sdk
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"io"
 	"log"
 	"net/http"

@@ -16,11 +16,9 @@ package main
 
 import (
 	"bytes"
-	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"log"
 	"net/http"
 	"slices"
@@ -77,10 +75,9 @@ func (w *bodyLogFlushResponseWriter) Flush() {
 }
 
 type handler struct {
-	pool            *pool
-	model           string
+	manager         *sdk.SessionManager
+	models          []string
 	servedModelName string
-	httpBackend     bool
 	inferenceSlots  chan struct{}
 }
 
@@ -113,42 +110,44 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// listModels returns a minimal OpenAI-compatible model list so benchmark
-// tools that call GET /v1/models don't fail.
+// listModels returns the static compatibility list, not an allowlist or catalog.
+// Deprecated: /v1/models and /models will be removed in v0.4.0.
 func (h *handler) listModels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "", "")
 		return
 	}
-	model := h.effectiveServedModelName()
+	names := h.models
+	if h.servedModelName != "" {
+		names = []string{h.servedModelName}
+	}
+	data := make([]map[string]interface{}, 0, len(names))
+	for _, model := range names {
+		data = append(data, map[string]interface{}{
+			"id": model, "object": "model", "created": 0, "owned_by": "cmaas",
+		})
+	}
 	resp := map[string]interface{}{
 		"object": "list",
-		"data": []map[string]interface{}{
-			{
-				"id":       model,
-				"object":   "model",
-				"created":  time.Now().Unix(),
-				"owned_by": "cmaas",
-			},
-		},
+		"data":   data,
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
 }
 
-func (h *handler) effectiveServedModelName() string {
-	if h.servedModelName != "" {
-		return h.servedModelName
+// backendModel preserves the explicit legacy alias and passes other model IDs through.
+func (h *handler) backendModel(requested string) string {
+	if h.servedModelName != "" && requested == h.servedModelName {
+		return h.models[0]
 	}
-	return h.model
+	return requested
 }
 
 func (h *handler) validateRequestedModel(w http.ResponseWriter, requested string) bool {
-	model := h.effectiveServedModelName()
-	if requested == model {
+	if strings.TrimSpace(requested) != "" {
 		return true
 	}
-	writeOpenAIModelNotFoundError(w, requested)
+	writeOpenAIError(w, http.StatusBadRequest, "model must be a non-empty string", "", "")
 	return false
 }
 
@@ -157,15 +156,19 @@ func readRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 }
 
 func readRequestBodyWithLimit(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
-	if err != nil {
+	reader := http.MaxBytesReader(w, r.Body, limit)
+	var buf bytes.Buffer
+	if r.ContentLength > 0 && r.ContentLength <= limit {
+		buf.Grow(int(r.ContentLength))
+	}
+	if _, err := buf.ReadFrom(reader); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			return nil, errRequestBodyTooLarge
 		}
 		return nil, err
 	}
-	return body, nil
+	return buf.Bytes(), nil
 }
 
 func writeRequestBodyError(w http.ResponseWriter, err error) {
@@ -174,14 +177,6 @@ func writeRequestBodyError(w http.ResponseWriter, err error) {
 		return
 	}
 	writeOpenAIError(w, http.StatusBadRequest, "failed to read request body", "", "")
-}
-
-func writeAcquireError(w http.ResponseWriter, err error, requestID string) {
-	message := "failed to acquire backend worker"
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		message = "request canceled before an available worker was assigned"
-	}
-	writeOpenAIError(w, http.StatusServiceUnavailable, message, "service_unavailable", requestID)
 }
 
 func (h *handler) acquireInferenceSlot(w http.ResponseWriter, requestID string) bool {
@@ -224,11 +219,12 @@ func (h *handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid request: "+err.Error(), "", "")
 		return
 	}
-	if err := validateInboundToolCalls(body); err != nil {
+	inboundMessages, _ := parseInboundMessages(body)
+	if err := validateInboundToolCalls(inboundMessages); err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, err.Error(), "", "")
 		return
 	}
-	if err := validateInboundMessageContent(body); err != nil {
+	if err := validateInboundMessageContent(inboundMessages); err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, err.Error(), "", "")
 		return
 	}
@@ -249,6 +245,12 @@ func (h *handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	for i, message := range req.Messages {
+		if message.ReasoningContent != "" && message.Role != "assistant" {
+			writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("messages[%d].reasoning_content is only supported for assistant messages", i), "", "")
+			return
+		}
+	}
 	normalizedMessages, err := normalizeSystemMessages(req.Messages)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid request: "+err.Error(), "", "")
@@ -258,14 +260,9 @@ func (h *handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	requestID := uuid.New().String()
 	respID := "chatcmpl-" + requestID
-	sdkRequestID := requestID
-	if h.httpBackend {
-		sdkRequestID = ""
-	}
 	sdkReq := &sdk.ChatCompletionRequest{
-		RequestID: sdkRequestID,
-		Messages:  msgs,
-		Stream:    req.Stream,
+		Messages: msgs,
+		Stream:   req.Stream,
 	}
 	if err := applyChatParameters(&req, sdkReq); err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid request: "+err.Error(), "", "")
@@ -276,37 +273,24 @@ func (h *handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	defer h.releaseInferenceSlot()
 
-	responseModel := h.effectiveServedModelName()
+	responseModel := req.Model
+	backendModel := h.backendModel(req.Model)
 	requestStartedAt := time.Now()
-	log.Printf("[INFO] request started local_request_id=%q id=%s endpoint=/v1/chat/completions stream=%t backend_model=%q served_model_name=%q", requestID, respID, req.Stream, h.model, responseModel)
+	log.Printf("[INFO] request started local_request_id=%q endpoint=/v1/chat/completions stream=%t backend_model=%q served_model_name=%q", requestID, req.Stream, backendModel, responseModel)
 
 	ctx := r.Context()
-	client, err := h.pool.acquire(ctx, r.Header.Get(cmaasProxyAffinityHeader))
+	completion, err := h.manager.Chat(ctx, backendModel, r.Header, sdkReq)
 	if err != nil {
-		log.Printf("[WARN] request failed local_request_id=%q id=%s phase=worker_acquire duration_ms=%d error=%v", requestID, respID, time.Since(requestStartedAt).Milliseconds(), err)
-		writeAcquireError(w, err, requestID)
-		return
-	}
-	defer h.pool.release(client)
-	completion, err := client.Chat(ctx, sdkReq)
-	if err != nil {
-		log.Printf("[WARN] request failed local_request_id=%q id=%s request_id=%s task_id=%s phase=client_chat duration_ms=%d error=%v", requestID, respID, sdk.RequestIDFromError(err), sdkReq.RequestID, time.Since(requestStartedAt).Milliseconds(), err)
+		log.Printf("[WARN] request failed local_request_id=%q request_id=%s phase=manager_chat duration_ms=%d error=%v", requestID, sdk.RequestIDFromError(err), time.Since(requestStartedAt).Milliseconds(), err)
 		writeSDKError(w, err, requestID)
 		return
 	}
 	backendRequestID := completion.TaskID
-	if h.httpBackend && !req.Stream {
+	if !req.Stream {
 		backendRequestID = completion.RequestID
 	}
 	if backendRequestID != "" {
 		respID = "chatcmpl-" + backendRequestID
-	}
-	if h.httpBackend && req.Stream {
-		log.Printf("[INFO] cmaas stream started local_request_id=%q local_id=%s stream=true", requestID, respID)
-	} else if h.httpBackend {
-		log.Printf("[INFO] cmaas request mapped local_request_id=%q id=%s request_id=%s stream=false", requestID, respID, backendRequestID)
-	} else {
-		log.Printf("[INFO] cmaas request mapped local_request_id=%q id=%s task_id=%s stream=%t", requestID, respID, backendRequestID, req.Stream)
 	}
 
 	created := time.Now().Unix()
@@ -323,13 +307,17 @@ func (h *handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	if req.Stream {
 		h.writeStream(w, completion, respID, created, responseModel, includeStreamUsage(req.StreamOptions), toolChoiceNone, legacyMode, singleToolOnly, req.TopLogprobs)
-		if h.httpBackend && completion.RequestID != "" {
+		if completion.RequestID != "" {
 			respID = "chatcmpl-" + completion.RequestID
 		}
 	} else {
 		h.writeResponse(w, completion, respID, created, responseModel, toolChoiceNone, legacyMode, singleToolOnly, req.TopLogprobs)
 	}
-	log.Printf("[INFO] request finished local_request_id=%q id=%s request_id=%s task_id=%s stream=%t context_error=%v stream_error=%v duration_ms=%d", requestID, respID, completion.RequestID, completion.TaskID, req.Stream, ctx.Err(), completion.Error, time.Since(requestStartedAt).Milliseconds())
+	cached := sdk.CachedTokensFromUsage(completion.Usage)
+	log.Printf("[INFO] request finished local_request_id=%q request_id=%s stream=%t duration_ms=%d prompt_tokens=%d completion_tokens=%d cached_tokens=%d cache_hit_pct=%s context_error=%v stream_error=%v",
+		requestID, completion.RequestID, req.Stream, time.Since(requestStartedAt).Milliseconds(),
+		completion.Usage.PromptTokens, completion.Usage.CompletionTokens, cached, sdk.CacheHitPct(cached, completion.Usage.PromptTokens),
+		ctx.Err(), completion.Error)
 }
 
 // convertOpenAIMessagesToSDK maps OpenAI chat messages to the SDK wire shape.
@@ -352,10 +340,11 @@ func convertOpenAIMessagesToSDK(messages []openAIMessage) []sdk.Message {
 			}
 		}
 		msg := sdk.Message{
-			Role:       m.Role,
-			Content:    m.Content,
-			ToolCalls:  sdkTCs,
-			ToolCallID: m.ToolCallID,
+			Role:             m.Role,
+			Content:          m.Content,
+			ReasoningContent: m.ReasoningContent,
+			ToolCalls:        sdkTCs,
+			ToolCallID:       m.ToolCallID,
 		}
 		if len(m.ContentParts) > 0 {
 			msg.Content = ""
@@ -613,14 +602,9 @@ func (h *handler) completions(w http.ResponseWriter, r *http.Request) {
 
 	requestID := uuid.New().String()
 	respID := "cmpl-" + requestID
-	sdkRequestID := requestID
-	if h.httpBackend {
-		sdkRequestID = ""
-	}
 	sdkReq := &sdk.ChatCompletionRequest{
-		RequestID: sdkRequestID,
-		Messages:  msgs,
-		Stream:    req.Stream,
+		Messages: msgs,
+		Stream:   req.Stream,
 	}
 	// max_completion_tokens takes precedence over max_tokens
 	maxTokens := req.MaxCompletionTokens
@@ -641,48 +625,39 @@ func (h *handler) completions(w http.ResponseWriter, r *http.Request) {
 	}
 	defer h.releaseInferenceSlot()
 
-	responseModel := h.effectiveServedModelName()
+	responseModel := req.Model
+	backendModel := h.backendModel(req.Model)
 	requestStartedAt := time.Now()
-	log.Printf("[INFO] request started local_request_id=%q id=%s endpoint=/v1/completions stream=%t backend_model=%q served_model_name=%q", requestID, respID, req.Stream, h.model, responseModel)
+	log.Printf("[INFO] request started local_request_id=%q endpoint=/v1/completions stream=%t backend_model=%q served_model_name=%q", requestID, req.Stream, backendModel, responseModel)
 
 	ctx := r.Context()
-	client, err := h.pool.acquire(ctx, r.Header.Get(cmaasProxyAffinityHeader))
+	completion, err := h.manager.Chat(ctx, backendModel, r.Header, sdkReq)
 	if err != nil {
-		log.Printf("[WARN] request failed local_request_id=%q id=%s phase=worker_acquire duration_ms=%d error=%v", requestID, respID, time.Since(requestStartedAt).Milliseconds(), err)
-		writeAcquireError(w, err, requestID)
-		return
-	}
-	defer h.pool.release(client)
-	completion, err := client.Chat(ctx, sdkReq)
-	if err != nil {
-		log.Printf("[WARN] request failed local_request_id=%q id=%s request_id=%s task_id=%s phase=client_chat duration_ms=%d error=%v", requestID, respID, sdk.RequestIDFromError(err), sdkReq.RequestID, time.Since(requestStartedAt).Milliseconds(), err)
+		log.Printf("[WARN] request failed local_request_id=%q request_id=%s phase=manager_chat duration_ms=%d error=%v", requestID, sdk.RequestIDFromError(err), time.Since(requestStartedAt).Milliseconds(), err)
 		writeSDKError(w, err, requestID)
 		return
 	}
 	backendRequestID := completion.TaskID
-	if h.httpBackend && !req.Stream {
+	if !req.Stream {
 		backendRequestID = completion.RequestID
 	}
 	if backendRequestID != "" {
 		respID = "cmpl-" + backendRequestID
-	}
-	if h.httpBackend && req.Stream {
-		log.Printf("[INFO] cmaas stream started local_request_id=%q local_id=%s stream=true", requestID, respID)
-	} else if h.httpBackend {
-		log.Printf("[INFO] cmaas request mapped local_request_id=%q id=%s request_id=%s stream=false", requestID, respID, backendRequestID)
-	} else {
-		log.Printf("[INFO] cmaas request mapped local_request_id=%q id=%s task_id=%s stream=%t", requestID, respID, backendRequestID, req.Stream)
 	}
 
 	created := time.Now().Unix()
 
 	if req.Stream {
 		h.writeCompletionsStream(w, completion, respID, created, responseModel)
-		if h.httpBackend && completion.RequestID != "" {
+		if completion.RequestID != "" {
 			respID = "cmpl-" + completion.RequestID
 		}
 	} else {
 		h.writeCompletionsResponse(w, completion, respID, created, responseModel)
 	}
-	log.Printf("[INFO] request finished local_request_id=%q id=%s request_id=%s task_id=%s stream=%t context_error=%v stream_error=%v duration_ms=%d", requestID, respID, completion.RequestID, completion.TaskID, req.Stream, ctx.Err(), completion.Error, time.Since(requestStartedAt).Milliseconds())
+	cached := sdk.CachedTokensFromUsage(completion.Usage)
+	log.Printf("[INFO] request finished local_request_id=%q request_id=%s stream=%t duration_ms=%d prompt_tokens=%d completion_tokens=%d cached_tokens=%d cache_hit_pct=%s context_error=%v stream_error=%v",
+		requestID, completion.RequestID, req.Stream, time.Since(requestStartedAt).Milliseconds(),
+		completion.Usage.PromptTokens, completion.Usage.CompletionTokens, cached, sdk.CacheHitPct(cached, completion.Usage.PromptTokens),
+		ctx.Err(), completion.Error)
 }

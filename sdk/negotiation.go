@@ -19,9 +19,9 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"log"
 	"strings"
 	"time"
@@ -29,9 +29,11 @@ import (
 	"github.com/dashscope/dashscope-confidential-maas/pkg/protocol"
 	"github.com/dashscope/dashscope-confidential-maas/pkg/transparency"
 	"github.com/dashscope/dashscope-confidential-maas/pkg/utils"
+
+	"github.com/patrickmn/go-cache"
 )
 
-func (c *Client) buildKeyNegotiationRequest() (*DashScopeMessage, *ecdsa.PrivateKey, []byte, error) {
+func buildKeyNegotiationRequest(route modelRoute, model string) (*DashScopeMessage, *ecdsa.PrivateKey, []byte, error) {
 	clientPrivKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to generate client ECDH key pair: %w", err)
@@ -49,10 +51,10 @@ func (c *Client) buildKeyNegotiationRequest() (*DashScopeMessage, *ecdsa.Private
 
 	keyNegReq := &DashScopeMessage{
 		Payload: DashScopePayload{
-			TaskGroup: c.route.taskGroup,
-			Task:      c.route.task,
-			Function:  c.route.function,
-			Model:     c.model,
+			TaskGroup: route.taskGroup,
+			Task:      route.task,
+			Function:  route.function,
+			Model:     model,
 			Input: map[string]interface{}{
 				"client_public_key": clientPubKeyPEM,
 				"action":            "key_negotiation",
@@ -63,7 +65,37 @@ func (c *Client) buildKeyNegotiationRequest() (*DashScopeMessage, *ecdsa.Private
 	return keyNegReq, clientPrivKey, clientPubKey, nil
 }
 
+func (c *Client) buildKeyNegotiationRequest() (*DashScopeMessage, *ecdsa.PrivateKey, []byte, error) {
+	return buildKeyNegotiationRequest(c.route, c.model)
+}
+
+// keyNegotiationVerifier bundles the verification dependencies shared by the
+// Client and SessionManager key-negotiation paths.
+type keyNegotiationVerifier struct {
+	pubKeyCache          *cache.Cache
+	teeVerifiers         map[string]teeVerifier
+	transparencyServices map[transparencyServiceID]transparency.TranslogService
+	allowFallback        bool
+}
+
+func (c *Client) keyVerifier() *keyNegotiationVerifier {
+	return &keyNegotiationVerifier{
+		pubKeyCache:          c.pubKeyCache,
+		teeVerifiers:         c.teeVerifiers,
+		transparencyServices: c.transparencyServices,
+		allowFallback:        c.allowAttestationFallback,
+	}
+}
+
 func (c *Client) finishKeyNegotiation(clientPrivKey *ecdsa.PrivateKey, clientPubKey []byte, output json.RawMessage) ([]byte, *AttestationResult, KeyNegotiationOutput, error) {
+	return c.keyVerifier().finishKeyNegotiation(clientPrivKey, clientPubKey, output)
+}
+
+func (c *Client) verifyTransparencyLogEntries(manifest *transparency.ReleaseManifest, entries []transparency.LogEntry) error {
+	return c.keyVerifier().verifyTransparencyLogEntries(manifest, entries)
+}
+
+func (v *keyNegotiationVerifier) finishKeyNegotiation(clientPrivKey *ecdsa.PrivateKey, clientPubKey []byte, output json.RawMessage) ([]byte, *AttestationResult, KeyNegotiationOutput, error) {
 	var keyNegOutput KeyNegotiationOutput
 	if err := json.Unmarshal(output, &keyNegOutput); err != nil {
 		return nil, nil, KeyNegotiationOutput{}, fmt.Errorf("failed to parse key negotiation output: %w", err)
@@ -86,7 +118,7 @@ func (c *Client) finishKeyNegotiation(clientPrivKey *ecdsa.PrivateKey, clientPub
 	serverPubKeyPEM := bundle.ServerPublicKey
 
 	// Cache hit: reuse previously verified result, derive new session key
-	if cached := c.findPubKeyCache(serverPubKeyPEM); cached != nil {
+	if cached := v.findPubKeyCache(serverPubKeyPEM); cached != nil {
 		sessionKey, err := deriveSessionKeyFromEphemeral(
 			clientPrivKey, clientPubKey,
 			bundle.EphemeralKeyShare, bundle.Signature, serverPubKeyPEM,
@@ -105,7 +137,7 @@ func (c *Client) finishKeyNegotiation(clientPrivKey *ecdsa.PrivateKey, clientPub
 	var verificationErr error
 	if len(bundle.Evidence) == 0 {
 		verificationErr = fmt.Errorf("missing evidence in attestation bundle")
-	} else if verifier, ok := c.teeVerifiers[bundle.TEEType]; !ok {
+	} else if verifier, ok := v.teeVerifiers[bundle.TEEType]; !ok {
 		verificationErr = fmt.Errorf("unsupported TEE type: %s", bundle.TEEType)
 	} else if err := verifier.VerifyEvidence(bundle.Evidence, serverPubKeyPEM); err != nil {
 		verificationErr = fmt.Errorf("TEE verification failed: %w", err)
@@ -118,7 +150,7 @@ func (c *Client) finishKeyNegotiation(clientPrivKey *ecdsa.PrivateKey, clientPub
 		verificationErr = fmt.Errorf("no transparency log entries in attestation bundle")
 	}
 	if verificationErr == nil {
-		if err := c.verifyTransparencyLogEntries(
+		if err := v.verifyTransparencyLogEntries(
 			&bundle.Transparency.ReleaseManifest,
 			bundle.Transparency.LogEntries,
 		); err != nil {
@@ -134,7 +166,7 @@ func (c *Client) finishKeyNegotiation(clientPrivKey *ecdsa.PrivateKey, clientPub
 			verificationErr = fmt.Errorf("TEE measurement cross-validation failed: %w", err)
 		}
 	}
-	if verificationErr != nil && !c.allowAttestationFallback {
+	if verificationErr != nil && !v.allowFallback {
 		return nil, nil, KeyNegotiationOutput{}, verificationErr
 	}
 
@@ -158,18 +190,18 @@ func (c *Client) finishKeyNegotiation(clientPrivKey *ecdsa.PrivateKey, clientPub
 	}
 
 	result.VerifiedAt = time.Now()
-	c.addPubKeyCache(serverPubKeyPEM, result)
+	v.addPubKeyCache(serverPubKeyPEM, result)
 
 	return sessionKey, result, keyNegOutput, nil
 }
 
-func (c *Client) verifyTransparencyLogEntries(manifest *transparency.ReleaseManifest, entries []transparency.LogEntry) error {
+func (v *keyNegotiationVerifier) verifyTransparencyLogEntries(manifest *transparency.ReleaseManifest, entries []transparency.LogEntry) error {
 	verified := 0
 	var verificationErrors []error
 
 	for i := range entries {
 		entry := &entries[i]
-		service, ok := c.transparencyServices[transparencyServiceID{
+		service, ok := v.transparencyServices[transparencyServiceID{
 			logType: transparency.LogType(entry.Type),
 			url:     strings.TrimRight(entry.URL, "/"),
 		}]
@@ -200,6 +232,28 @@ func (c *Client) verifyTransparencyLogEntries(manifest *transparency.ReleaseMani
 		return fmt.Errorf("no supported transparency log entries verified: %w", errors.Join(verificationErrors...))
 	}
 	return fmt.Errorf("no supported transparency log entries verified")
+}
+
+func (v *keyNegotiationVerifier) findPubKeyCache(pubKey string) *verifiedPubKeyCacheEntry {
+	if v.pubKeyCache == nil {
+		return nil
+	}
+	if val, found := v.pubKeyCache.Get(pubKey); found {
+		entry := val.(*verifiedPubKeyCacheEntry)
+		return &verifiedPubKeyCacheEntry{
+			verifiedAt: entry.verifiedAt,
+		}
+	}
+	return nil
+}
+
+func (v *keyNegotiationVerifier) addPubKeyCache(pubKey string, result *AttestationResult) {
+	if v.pubKeyCache == nil {
+		return
+	}
+	v.pubKeyCache.Set(pubKey, &verifiedPubKeyCacheEntry{
+		verifiedAt: result.VerifiedAt,
+	}, cache.DefaultExpiration)
 }
 
 // deriveSessionKeyFromEphemeral computes shared secret and derives session key

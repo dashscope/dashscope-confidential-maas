@@ -18,9 +18,11 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,12 +36,39 @@ const (
 
 var debugEnabled = os.Getenv(debugEnv) == "true"
 
+// parseModelNames parses the deprecated static list; it never restricts request models.
+func parseModelNames(value string) ([]string, error) {
+	var models []string
+	for _, name := range strings.Split(value, ",") {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return nil, fmt.Errorf("--model must not contain empty model IDs")
+		}
+		if !slices.Contains(models, name) {
+			models = append(models, name)
+		}
+	}
+	return models, nil
+}
+
 func main() {
 	endpoint := flag.String("endpoint", "", "Model Studio gateway endpoint (required)")
-	model := flag.String("model", "", "Model name (required)")
-	servedModelName := flag.String("served-model-name", "", "Served model name exposed to API clients (defaults to --model)")
+	var models []string
+	modelSpecified := false
+	flag.Func("model", "Deprecated: removed in v0.4.0. Optional comma-separated model IDs for the static model list; does not restrict requests. Specify only once.", func(value string) error {
+		if modelSpecified {
+			return fmt.Errorf("--model may only be specified once; separate model IDs with commas")
+		}
+		modelSpecified = true
+		var err error
+		models, err = parseModelNames(value)
+		return err
+	})
+	servedModelName := flag.String("served-model-name", "", "Deprecated: removed in v0.4.0. Legacy alias for exactly one --model; other request model IDs pass through unchanged.")
 	listen := flag.String("listen", "127.0.0.1:8080", "HTTP listen address (use a non-loopback address explicitly for remote access)")
-	workers := flag.Int("workers", 32, "Number of CMaaS clients and sticky backend paths")
+	sessionsPerModel := flag.Int("sessions-per-model", 8192, "Maximum cached sessions per model (LRU eviction)")
+	sessionTTL := flag.Duration("session-ttl", 480*time.Second, "Idle session TTL (should be lower than the server-side session-key idle TTL)")
+	flag.Int("workers", 0, "Deprecated: ignored; removed in v0.4.0. Session management is automatic.")
 	maxConcurrency := flag.Int("max-concurrency", 0, "Maximum concurrent HTTP-backend requests (0 = unlimited)")
 	cacheTTL := flag.Duration("cache-ttl", 12*time.Hour, "Public key cache TTL (set 0 to disable)")
 	transparencyReportDir := flag.String("transparency-report-dir", "", "Directory for local transparency reports (default: OS-specific)")
@@ -49,12 +78,27 @@ func main() {
 	if *endpoint == "" {
 		log.Fatal("endpoint flag is required")
 	}
-	if *model == "" {
-		log.Fatal("model flag is required")
+	if *servedModelName != "" {
+		if strings.TrimSpace(*servedModelName) == "" {
+			log.Fatal("--served-model-name must not be blank")
+		}
+		if len(models) != 1 {
+			log.Fatal("--served-model-name requires exactly one model ID in --model")
+		}
 	}
 	if *maxConcurrency < 0 {
 		log.Fatal("max-concurrency must not be negative")
 	}
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "model":
+			log.Print("[WARN] --model is deprecated and will be removed in v0.4.0; it only configures the static model list and legacy alias target, not model admission. Requests may use other real CMaaS model IDs.")
+		case "served-model-name":
+			log.Print("[WARN] --served-model-name is deprecated and will be removed in v0.4.0; move alias mapping to the caller or AI gateway before upgrading.")
+		case "workers":
+			log.Print("[WARN] --workers is deprecated, ignored, and will be removed in v0.4.0. Session management is automatic; --sessions-per-model controls cached session capacity and --max-concurrency controls request concurrency, neither is an equivalent replacement.")
+		}
+	})
 
 	apiKey := os.Getenv("DASHSCOPE_API_KEY")
 	if apiKey == "" {
@@ -70,34 +114,32 @@ func main() {
 
 	ttl := *cacheTTL
 	if ttl == 0 {
-		ttl = -1 // disable cache
+		ttl = -1
 	}
 
-	opts := &sdk.Options{
-		Endpoint:                     *endpoint,
-		APIKey:                       apiKey,
-		Model:                        *model,
-		PubKeyCacheTTL:               ttl,
-		TransparencyReportDir:        *transparencyReportDir,
-		NoPromptInTransparencyReport: *noPromptInTransparencyReport,
-		AllowAttestationFallback:     allowAttestationFallback,
-	}
-
-	log.Printf("Creating pool of %d CMaaS client sessions...", *workers)
-	p, err := newPool(*workers, opts)
+	mgr, err := sdk.NewSessionManager(&sdk.SessionManagerOptions{
+		Options: sdk.Options{
+			Endpoint:                     *endpoint,
+			APIKey:                       apiKey,
+			PubKeyCacheTTL:               ttl,
+			TransparencyReportDir:        *transparencyReportDir,
+			NoPromptInTransparencyReport: *noPromptInTransparencyReport,
+			AllowAttestationFallback:     allowAttestationFallback,
+		},
+		SessionsPerModel: *sessionsPerModel,
+		SessionTTL:       *sessionTTL,
+	})
 	if err != nil {
-		log.Fatalf("Failed to create client pool: %v", err)
+		log.Fatalf("Failed to create session manager: %v", err)
 	}
-	defer p.close()
+	defer mgr.Close()
 
-	httpBackend := strings.HasPrefix(*endpoint, "http://") || strings.HasPrefix(*endpoint, "https://")
 	h := &handler{
-		pool:            p,
-		model:           *model,
+		manager:         mgr,
+		models:          models,
 		servedModelName: *servedModelName,
-		httpBackend:     httpBackend,
 	}
-	if httpBackend && *maxConcurrency > 0 {
+	if *maxConcurrency > 0 {
 		h.inferenceSlots = make(chan struct{}, *maxConcurrency)
 	}
 
@@ -105,21 +147,20 @@ func main() {
 		Addr:         *listen,
 		Handler:      h,
 		ReadTimeout:  5 * time.Minute,
-		WriteTimeout: 0, // SSE streams may legitimately run longer than a fixed write deadline.
+		WriteTimeout: 0,
 		IdleTimeout:  2 * time.Minute,
 	}
 
-	log.Printf("OpenAI-compatible proxy listening on %s (workers=%d, max_concurrency=%d)", *listen, *workers, cap(h.inferenceSlots))
-	log.Printf("CMaaS backend endpoint=%s model=%q served_model_name=%q transport_http=%t", *endpoint, *model, h.effectiveServedModelName(), httpBackend)
-	log.Printf("  POST /v1/chat/completions (for --backend openai-chat)")
-	log.Printf("  POST /v1/completions      (for --backend vllm / openai)")
-	log.Printf("  GET  /v1/models")
+	log.Printf("OpenAI-compatible proxy listening on %s (dynamic models, sessions_per_model=%d, session_ttl=%s, max_concurrency=%d)", *listen, *sessionsPerModel, *sessionTTL, cap(h.inferenceSlots))
+	log.Printf("CMaaS backend endpoint=%s", *endpoint)
+	log.Printf("  POST /v1/chat/completions")
+	log.Printf("  POST /v1/completions")
+	log.Printf("  GET  /v1/models (deprecated; removed in v0.4.0; static configured list only)")
 
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("Server error: %v", err)
 	}
 
-	// Graceful shutdown
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	srv.Shutdown(ctx)

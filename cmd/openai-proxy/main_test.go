@@ -17,9 +17,9 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -148,78 +148,8 @@ func TestApplyChatParametersPrefersTopLevelReasoningEffort(t *testing.T) {
 	assert.NotContains(t, sdkReq.ChatTemplateKwargs, "reasoning_effort")
 }
 
-// TestEffectiveServedModelNameDefaultsToBackendModel verifies the served API model defaults to --model.
-func TestEffectiveServedModelNameDefaultsToBackendModel(t *testing.T) {
-	h := &handler{model: "backend-model"}
-
-	assert.Equal(t, "backend-model", h.effectiveServedModelName())
-}
-
-// TestEffectiveServedModelNameUsesServedModelName verifies --served-model-name overrides only the exposed model name.
-func TestEffectiveServedModelNameUsesServedModelName(t *testing.T) {
-	h := &handler{model: "backend-model", servedModelName: "glm-5.1"}
-
-	assert.Equal(t, "glm-5.1", h.effectiveServedModelName())
-}
-
-// TestValidateRequestedModelRejectsMismatch verifies requests must name the exposed model.
-func TestValidateRequestedModelRejectsMismatch(t *testing.T) {
-	h := &handler{model: "backend-model", servedModelName: "glm-5.1"}
-	rr := httptest.NewRecorder()
-
-	ok := h.validateRequestedModel(rr, "backend-model")
-
-	assert.False(t, ok)
-	assert.Equal(t, http.StatusBadRequest, rr.Code)
-	var env openAIErrorResponse
-	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &env))
-	assert.Equal(t, "model_not_found", env.Error.Code)
-	assert.Equal(t, "invalid_request_error", env.Error.Type)
-	assert.Equal(t, "The model `backend-model` does not exist or you do not have access to it.", env.Error.Message)
-	assert.Nil(t, env.Error.Param)
-	assert.NotEmpty(t, env.RequestID)
-
-	var raw map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &raw))
-	assert.NotContains(t, raw, "id")
-}
-
-// TestListModelsReturnsServedModelName verifies model discovery exposes the served model name.
-func TestListModelsReturnsServedModelName(t *testing.T) {
-	h := &handler{model: "backend-model", servedModelName: "glm-5.1"}
-	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
-	rr := httptest.NewRecorder()
-
-	h.ServeHTTP(rr, req)
-
-	require.Equal(t, http.StatusOK, rr.Code)
-	var resp struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
-	}
-	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &resp))
-	require.Len(t, resp.Data, 1)
-	assert.Equal(t, "glm-5.1", resp.Data[0].ID)
-}
-
-// TestChatCompletionsRejectsMismatchedServedModelName verifies chat requests fail before backend acquisition.
-func TestChatCompletionsRejectsMismatchedServedModelName(t *testing.T) {
-	h := &handler{model: "backend-model", servedModelName: "glm-5.1"}
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{
-		"model": "backend-model",
-		"messages": [{"role": "user", "content": "hi"}]
-	}`))
-	rr := httptest.NewRecorder()
-
-	h.ServeHTTP(rr, req)
-
-	assert.Equal(t, http.StatusBadRequest, rr.Code)
-	assert.Contains(t, rr.Body.String(), "model_not_found")
-}
-
 func TestChatCompletionsRejectsMissingMessages(t *testing.T) {
-	h := &handler{model: "backend-model"}
+	h := &handler{}
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{
 		"model": "backend-model"
 	}`))
@@ -256,27 +186,12 @@ func TestChatCompletionsRejectsInvalidCompatibilityParameters(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 			rr := httptest.NewRecorder()
 
-			(&handler{model: "backend-model"}).ServeHTTP(rr, req)
+			(&handler{}).ServeHTTP(rr, req)
 
 			assert.Equal(t, http.StatusBadRequest, rr.Code)
 			assert.Contains(t, rr.Body.String(), tt.want)
 		})
 	}
-}
-
-// TestCompletionsRejectsMismatchedServedModelName verifies completions requests use the same model gate.
-func TestCompletionsRejectsMismatchedServedModelName(t *testing.T) {
-	h := &handler{model: "backend-model", servedModelName: "glm-5.1"}
-	req := httptest.NewRequest(http.MethodPost, "/v1/completions", strings.NewReader(`{
-		"model": "backend-model",
-		"prompt": "hi"
-	}`))
-	rr := httptest.NewRecorder()
-
-	h.ServeHTTP(rr, req)
-
-	assert.Equal(t, http.StatusBadRequest, rr.Code)
-	assert.Contains(t, rr.Body.String(), "model_not_found")
 }
 
 func TestApplyChatParametersStopString(t *testing.T) {
@@ -630,7 +545,8 @@ func TestValidateInboundToolCallsRejectsInvalidFunctionNames(t *testing.T) {
 		`{"messages":[{"role":"assistant","tool_calls":[{"function":{"name":null,"arguments":"{}"}}]}]}`,
 		`{"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"","arguments":"{}"}}]}]}`,
 	} {
-		err := validateInboundToolCalls([]byte(body))
+		msgs, _ := parseInboundMessages([]byte(body))
+		err := validateInboundToolCalls(msgs)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "function.name must be a non-empty string")
 	}
@@ -930,7 +846,8 @@ func TestUnsupportedCompatibilityFieldsAreSilentlyIgnored(t *testing.T) {
 	require.NoError(t, json.Unmarshal(normalized, &fields))
 	assert.NotContains(t, fields, "head_response_per_tokens")
 	assert.NotContains(t, fields, "cache_control")
-	assert.NoError(t, validateInboundMessageContent(normalized))
+	msgs, _ := parseInboundMessages(normalized)
+	assert.NoError(t, validateInboundMessageContent(msgs))
 }
 
 func TestValidateChatRequestSemanticsRejectsInvalidCombinations(t *testing.T) {
@@ -1654,9 +1571,9 @@ func TestWriteStreamErrorBeforeFirstChunkWritesOpenAIError(t *testing.T) {
 	close(chunks)
 
 	completion := &sdk.ChatCompletion{
-		TaskID: "task-err",
-		Chunks: chunks,
-		Error:  &sdk.APIError{StatusCode: 400, Message: "when using `top_logprobs`, `logprobs` must be set to true"},
+		RequestID: "gateway-err",
+		Chunks:    chunks,
+		Error:     &sdk.APIError{StatusCode: 400, Message: "when using `top_logprobs`, `logprobs` must be set to true"},
 	}
 
 	rr := httptest.NewRecorder()
@@ -1668,7 +1585,7 @@ func TestWriteStreamErrorBeforeFirstChunkWritesOpenAIError(t *testing.T) {
 
 	var env openAIErrorResponse
 	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &env))
-	assert.Equal(t, "task-err", env.RequestID)
+	assert.Equal(t, "gateway-err", env.RequestID)
 	assert.Equal(t, "invalid_request_error", env.Error.Type)
 	assert.Equal(t, "invalid_parameter_error", env.Error.Code)
 	assert.Contains(t, env.Error.Message, "top_logprobs")
@@ -1687,7 +1604,7 @@ func TestWriteStreamHTTPErrorUsesGatewayRequestID(t *testing.T) {
 	}
 
 	rr := httptest.NewRecorder()
-	(&handler{httpBackend: true}).writeStream(rr, completion, "chatcmpl-test", 123, "main", false, false, false, false, nil)
+	(&handler{}).writeStream(rr, completion, "chatcmpl-test", 123, "main", false, false, false, false, nil)
 
 	assert.Equal(t, http.StatusInternalServerError, rr.Code)
 	var env openAIErrorResponse
@@ -1710,7 +1627,7 @@ func TestWriteStreamHTTPUsesRetriedGatewayRequestID(t *testing.T) {
 	}()
 
 	rr := httptest.NewRecorder()
-	(&handler{httpBackend: true}).writeStream(rr, completion, "chatcmpl-initial-request-id", 123, "main", false, false, false, false, nil)
+	(&handler{}).writeStream(rr, completion, "chatcmpl-initial-request-id", 123, "main", false, false, false, false, nil)
 
 	events := streamDataEvents(rr.Body.String())
 	require.Len(t, events, 3)
@@ -1732,32 +1649,12 @@ func TestWriteStreamHTTPUsesInitialGatewayRequestIDWithoutRecovery(t *testing.T)
 	}
 
 	rr := httptest.NewRecorder()
-	(&handler{httpBackend: true}).writeStream(rr, completion, "chatcmpl-local-id", 123, "main", false, false, false, false, nil)
+	(&handler{}).writeStream(rr, completion, "chatcmpl-local-id", 123, "main", false, false, false, false, nil)
 
 	for _, event := range streamDataEvents(rr.Body.String()) {
 		var chunk openAIChunk
 		require.NoError(t, json.Unmarshal([]byte(event), &chunk))
 		assert.Equal(t, "chatcmpl-gateway-request-id", chunk.ID)
-	}
-}
-
-func TestWriteStreamWebSocketKeepsTaskResponseID(t *testing.T) {
-	chunks := make(chan sdk.ChatCompletionChunk, 1)
-	chunks <- sdk.ChatCompletionChunk{Content: "hello"}
-	close(chunks)
-	completion := &sdk.ChatCompletion{
-		RequestID:    "http-request-id-must-be-ignored",
-		Chunks:       chunks,
-		FinishReason: "stop",
-	}
-
-	rr := httptest.NewRecorder()
-	(&handler{}).writeStream(rr, completion, "chatcmpl-task-id", 123, "main", false, false, false, false, nil)
-
-	for _, event := range streamDataEvents(rr.Body.String()) {
-		var chunk openAIChunk
-		require.NoError(t, json.Unmarshal([]byte(event), &chunk))
-		assert.Equal(t, "chatcmpl-task-id", chunk.ID)
 	}
 }
 
@@ -1775,7 +1672,7 @@ func TestWriteStreamHTTPErrorUsesRetriedGatewayRequestID(t *testing.T) {
 	}()
 
 	rr := httptest.NewRecorder()
-	(&handler{httpBackend: true}).writeStream(rr, completion, "chatcmpl-initial-request-id", 123, "main", false, false, false, false, nil)
+	(&handler{}).writeStream(rr, completion, "chatcmpl-initial-request-id", 123, "main", false, false, false, false, nil)
 
 	var env openAIErrorResponse
 	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &env))
@@ -1797,7 +1694,7 @@ func TestWriteStreamHTTPErrorBeforeFirstChunkUsesErrorRequestID(t *testing.T) {
 	}
 
 	rr := httptest.NewRecorder()
-	(&handler{httpBackend: true}).writeStream(rr, completion, "chatcmpl-local-id", 123, "main", false, false, false, false, nil)
+	(&handler{}).writeStream(rr, completion, "chatcmpl-local-id", 123, "main", false, false, false, false, nil)
 
 	var env openAIErrorResponse
 	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &env))
@@ -1814,7 +1711,7 @@ func TestWriteStreamHTTPEmptySuccessUsesLatestGatewayRequestID(t *testing.T) {
 	}()
 
 	rr := httptest.NewRecorder()
-	(&handler{httpBackend: true}).writeStream(rr, completion, "chatcmpl-local-id", 123, "main", false, false, false, false, nil)
+	(&handler{}).writeStream(rr, completion, "chatcmpl-local-id", 123, "main", false, false, false, false, nil)
 
 	events := streamDataEvents(rr.Body.String())
 	require.Len(t, events, 2)
@@ -1840,7 +1737,7 @@ func TestWriteStreamHTTPErrorAfterChunkUsesRetriedGatewayRequestID(t *testing.T)
 	}()
 
 	rr := httptest.NewRecorder()
-	(&handler{httpBackend: true}).writeStream(rr, completion, "chatcmpl-initial-request-id", 123, "main", false, false, false, false, nil)
+	(&handler{}).writeStream(rr, completion, "chatcmpl-initial-request-id", 123, "main", false, false, false, false, nil)
 
 	events := streamDataEvents(rr.Body.String())
 	require.Len(t, events, 3)
@@ -1868,7 +1765,7 @@ func TestWriteCompletionsStreamHTTPUsesRetriedGatewayRequestID(t *testing.T) {
 	}()
 
 	rr := httptest.NewRecorder()
-	(&handler{httpBackend: true}).writeCompletionsStream(rr, completion, "cmpl-initial-request-id", 123, "main")
+	(&handler{}).writeCompletionsStream(rr, completion, "cmpl-initial-request-id", 123, "main")
 
 	events := streamDataEvents(rr.Body.String())
 	require.Len(t, events, 2)
@@ -1890,7 +1787,7 @@ func TestWriteCompletionsStreamHTTPErrorAfterChunkUsesRetriedGatewayRequestID(t 
 	}()
 
 	rr := httptest.NewRecorder()
-	(&handler{httpBackend: true}).writeCompletionsStream(rr, completion, "cmpl-local-id", 123, "main")
+	(&handler{}).writeCompletionsStream(rr, completion, "cmpl-local-id", 123, "main")
 
 	events := streamDataEvents(rr.Body.String())
 	require.Len(t, events, 2)
@@ -1916,7 +1813,7 @@ func TestWriteCompletionsStreamErrorAfterFirstChunkStopsWithoutSuccess(t *testin
 	}
 
 	rr := httptest.NewRecorder()
-	(&handler{httpBackend: true}).writeCompletionsStream(rr, completion, "cmpl-gateway-request-id", 123, "main")
+	(&handler{}).writeCompletionsStream(rr, completion, "cmpl-gateway-request-id", 123, "main")
 
 	assert.Equal(t, http.StatusOK, rr.Code)
 	assert.Contains(t, rr.Body.String(), `"message":"backend failed"`)
@@ -1940,7 +1837,7 @@ func TestWriteStreamErrorAfterFirstChunkUsesOpenAIErrorEvent(t *testing.T) {
 	}
 
 	rr := httptest.NewRecorder()
-	(&handler{httpBackend: true}).writeStream(rr, completion, "chatcmpl-test", 123, "main", false, false, false, false, nil)
+	(&handler{}).writeStream(rr, completion, "chatcmpl-test", 123, "main", false, false, false, false, nil)
 
 	assert.Equal(t, http.StatusOK, rr.Code)
 	assert.Contains(t, rr.Body.String(), "data: [DONE]")
@@ -1972,7 +1869,7 @@ func TestWriteStreamErrorAfterToolCallUsesOpenAIErrorEvent(t *testing.T) {
 	}
 
 	rr := httptest.NewRecorder()
-	(&handler{httpBackend: true}).writeStream(rr, completion, "chatcmpl-test", 123, "main", false, false, false, false, nil)
+	(&handler{}).writeStream(rr, completion, "chatcmpl-test", 123, "main", false, false, false, false, nil)
 
 	result := rr.Result()
 	defer result.Body.Close()
@@ -2158,27 +2055,30 @@ func TestJSONUnmarshalMessageRewritesMessagesTypeError(t *testing.T) {
 }
 
 func TestJSONUnmarshalMessageRewritesContentObjectError(t *testing.T) {
-	err := validateInboundMessageContent([]byte(`{"messages":[
+	msgs, _ := parseInboundMessages([]byte(`{"messages":[
 		{"role":"system","content":"hi"},
 		{"role":"user","content":{"type":"text","text":"hi"}}
 	]}`))
+	err := validateInboundMessageContent(msgs)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "messages.1.content")
 	assert.Contains(t, err.Error(), "input should be a valid string or list")
 }
 
 func TestValidateInboundMessageContentAcceptsStringListItems(t *testing.T) {
-	err := validateInboundMessageContent([]byte(`{"messages":[
+	msgs, _ := parseInboundMessages([]byte(`{"messages":[
 		{"role":"user","content":"hi"},
 		{"role":"assistant","content":["id","choices"]}
 	]}`))
+	err := validateInboundMessageContent(msgs)
 	require.NoError(t, err)
 }
 
 func TestValidateInboundMessageContentRejectsOtherScalarListItems(t *testing.T) {
-	err := validateInboundMessageContent([]byte(`{"messages":[
+	msgs, _ := parseInboundMessages([]byte(`{"messages":[
 		{"role":"assistant","content":[42]}
 	]}`))
+	err := validateInboundMessageContent(msgs)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "if content is list. item must be dict")
 }
@@ -2387,53 +2287,6 @@ func TestReadRequestBodyRejectsOversizedBody(t *testing.T) {
 	assert.Equal(t, http.StatusRequestEntityTooLarge, rr.Code)
 }
 
-func TestNewPoolRejectsNonPositiveWorkers(t *testing.T) {
-	_, err := newPool(0, nil)
-
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "workers must be positive")
-}
-
-func TestPoolAcquireHonorsCanceledContext(t *testing.T) {
-	p := &pool{available: make(chan *sdk.Client)}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	client, err := p.acquire(ctx, "")
-
-	require.ErrorIs(t, err, context.Canceled)
-	assert.Nil(t, client)
-}
-
-// TestHTTPPoolUsesStableAffinity verifies the same affinity key selects the same HTTP client.
-func TestHTTPPoolUsesStableAffinity(t *testing.T) {
-	clients := []*sdk.Client{{}, {}, {}}
-	p := &pool{clients: clients, http: true}
-
-	first, err := p.acquire(context.Background(), "tenant-session-1")
-	require.NoError(t, err)
-	second, err := p.acquire(context.Background(), "tenant-session-1")
-	require.NoError(t, err)
-	anonymous, err := p.acquire(context.Background(), "")
-	require.NoError(t, err)
-
-	assert.Same(t, first, second)
-	assert.Same(t, clients[0], anonymous)
-}
-
-// TestHTTPPoolRoundRobinsWithoutAffinity verifies anonymous HTTP requests spread across sticky clients.
-func TestHTTPPoolRoundRobinsWithoutAffinity(t *testing.T) {
-	clients := []*sdk.Client{{}, {}, {}}
-	p := &pool{clients: clients, http: true}
-
-	for _, expected := range clients {
-		client, err := p.acquire(context.Background(), "")
-		require.NoError(t, err)
-		assert.Same(t, expected, client)
-	}
-}
-
-// TestHTTPConcurrencyLimitReturnsRateLimit verifies saturated HTTP handlers fail immediately with 429.
 func TestHTTPConcurrencyLimitReturnsRateLimit(t *testing.T) {
 	h := &handler{inferenceSlots: make(chan struct{}, 1)}
 	require.True(t, h.acquireInferenceSlot(httptest.NewRecorder(), "request-1"))
@@ -2443,4 +2296,160 @@ func TestHTTPConcurrencyLimitReturnsRateLimit(t *testing.T) {
 	assert.False(t, h.acquireInferenceSlot(recorder, "request-2"))
 	assert.Equal(t, http.StatusTooManyRequests, recorder.Code)
 	assert.Contains(t, recorder.Body.String(), `"code":"rate_limit_exceeded"`)
+}
+
+func TestReasoningHistoryProxyPreservesSuppliedHistory(t *testing.T) {
+	// Supplied history is preserved without a separate flag and absent history remains omitted.
+	var request openAIChatRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"messages":[{"role":"user","content":"question"},{"role":"assistant","content":null,"reasoning_content":"plan\n  ","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"result"}]}`), &request))
+	enabled := convertOpenAIMessagesToSDK(request.Messages)
+	assert.Equal(t, "plan\n  ", enabled[1].ReasoningContent)
+	assert.Equal(t, "call_1", enabled[1].ToolCalls[0].ID)
+	assert.Equal(t, "call_1", enabled[2].ToolCallID)
+	assert.Equal(t, "plan\n  ", request.Messages[1].ReasoningContent)
+	request.Messages[1].ReasoningContent = ""
+	omitted, err := json.Marshal(convertOpenAIMessagesToSDK(request.Messages))
+	require.NoError(t, err)
+	assert.NotContains(t, string(omitted), "reasoning_content")
+}
+
+func TestReasoningHistoryProxyRejectsNonAssistantHistory(t *testing.T) {
+	// Replay must reject invalid roles before system normalization can discard the field.
+	for _, role := range []string{"system", "user", "tool"} {
+		t.Run(role, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"test","messages":[{"role":"`+role+`","content":"text","reasoning_content":"invalid"}]}`))
+			(&handler{}).ServeHTTP(recorder, req)
+			assert.Equal(t, http.StatusBadRequest, recorder.Code)
+			assert.Contains(t, recorder.Body.String(), "reasoning_content")
+		})
+	}
+}
+
+// TestRequestsForwardModel checks the model sent by each handler, stopping at key negotiation.
+func TestRequestsForwardModel(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Model string `json:"model"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"code": "AccessDenied", "message": request.Model, "request_id": "gateway-id",
+		})
+	}))
+	t.Cleanup(server.Close)
+	mgr, err := sdk.NewSessionManager(&sdk.SessionManagerOptions{
+		Options: sdk.Options{
+			Endpoint: server.URL + "/api/v1/services", APIKey: "test-only",
+			DisableTransparencyReport: true,
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { mgr.Close() })
+	for _, tc := range []struct {
+		name                   string
+		models                 []string
+		alias, requested, want string
+	}{
+		{name: "no configuration", requested: "C", want: "C"},
+		{name: "outside single model", models: []string{"A"}, requested: "C", want: "C"},
+		{name: "outside model list", models: []string{"A", "B"}, requested: "C", want: "C"},
+		{name: "alias", models: []string{"A"}, alias: "alias-A", requested: "alias-A", want: "A"},
+		{name: "real alias target", models: []string{"A"}, alias: "alias-A", requested: "A", want: "A"},
+		{name: "outside alias", models: []string{"A"}, alias: "alias-A", requested: "C", want: "C"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &handler{manager: mgr, models: tc.models, servedModelName: tc.alias}
+			for _, endpoint := range []struct{ path, body string }{
+				{"/v1/chat/completions", `{"model":%q,"messages":[{"role":"user","content":"hello"}]}`},
+				{"/v1/completions", `{"model":%q,"prompt":"hello"}`},
+			} {
+				body := fmt.Sprintf(endpoint.body, tc.requested)
+				req := httptest.NewRequest(http.MethodPost, endpoint.path, strings.NewReader(body))
+				rr := httptest.NewRecorder()
+				h.ServeHTTP(rr, req)
+				require.Equal(t, http.StatusForbidden, rr.Code, rr.Body.String())
+				var response struct {
+					Error struct {
+						Message string `json:"message"`
+					} `json:"error"`
+					RequestID string `json:"request_id"`
+				}
+				require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &response))
+				assert.Equal(t, tc.want, response.Error.Message)
+				assert.Equal(t, "gateway-id", response.RequestID)
+			}
+		})
+	}
+}
+
+// TestParseModelNames covers comma lists, trimming, deduplication, and empty entries.
+func TestParseModelNames(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  []string
+	}{
+		{"A", []string{"A"}},
+		{" A, B,A ", []string{"A", "B"}},
+		{"", nil}, {" ", nil}, {"A,", nil}, {",A", nil}, {"A,,B", nil},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			got, err := parseModelNames(tc.input)
+			if tc.want == nil {
+				require.ErrorContains(t, err, "empty model IDs")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestStaticModelLists covers both paths, empty arrays, multiple models, and alias presentation.
+func TestStaticModelLists(t *testing.T) {
+	for _, tc := range []struct {
+		h    handler
+		want []string
+	}{
+		{},
+		{h: handler{models: []string{"A"}}, want: []string{"A"}},
+		{h: handler{models: []string{"A", "B"}}, want: []string{"A", "B"}},
+		{h: handler{models: []string{"A"}, servedModelName: "alias"}, want: []string{"alias"}},
+	} {
+		for _, path := range []string{"/v1/models", "/models"} {
+			rr := httptest.NewRecorder()
+			tc.h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
+			require.Equal(t, http.StatusOK, rr.Code)
+			var resp struct {
+				Data []struct {
+					ID string `json:"id"`
+				} `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &resp))
+			require.NotNil(t, resp.Data)
+			require.Len(t, resp.Data, len(tc.want))
+			for i, name := range tc.want {
+				assert.Equal(t, name, resp.Data[i].ID)
+			}
+
+		}
+	}
+}
+
+// TestRequestsRejectEmptyModel checks every inference entry point before any backend call.
+func TestRequestsRejectEmptyModel(t *testing.T) {
+	for _, path := range []string{"/v1/chat/completions", "/v1/completions"} {
+		for _, value := range []string{"", "   "} {
+			body := fmt.Sprintf(`{"model":%q,"stream":%t,"messages":[{"role":"user","content":"hello"}],"prompt":"hello","max_tokens":16}`, value, false)
+			rr := httptest.NewRecorder()
+			(&handler{}).ServeHTTP(rr, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
+			assert.Equal(t, http.StatusBadRequest, rr.Code)
+			assert.Contains(t, rr.Body.String(), "model")
+		}
+	}
 }

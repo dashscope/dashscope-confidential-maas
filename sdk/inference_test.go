@@ -16,7 +16,7 @@ package sdk
 
 import (
 	"context"
-	"encoding/json"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"net/http"
 	"testing"
 
@@ -282,6 +282,35 @@ func TestEncryptOutboundMessagesEncryptsMultimodalContent(t *testing.T) {
 	assert.Equal(t, "auto", encrypted[0].ContentParts[1].ImageURL.Detail)
 }
 
+// TestEncryptOutboundMessagesPreservesEmptyTextContentPart verifies an explicit empty text part survives transport unchanged.
+func TestEncryptOutboundMessagesPreservesEmptyTextContentPart(t *testing.T) {
+	sessionKey := []byte("0123456789abcdef0123456789abcdef")
+	messages := []Message{{
+		Role: "user",
+		ContentParts: []ContentPart{
+			{Type: "text", Text: ""},
+			{Type: "text", Text: "private prompt"},
+		},
+	}}
+
+	encrypted, err := encryptOutboundMessages(context.Background(), messages, sessionKey)
+	require.NoError(t, err)
+	require.Len(t, encrypted, 1)
+	require.Len(t, encrypted[0].ContentParts, 2)
+	assert.Empty(t, encrypted[0].ContentParts[0].Text)
+	assert.NotEqual(t, messages[0].ContentParts[1].Text, encrypted[0].ContentParts[1].Text)
+	assert.Equal(t, "private prompt", messages[0].ContentParts[1].Text)
+	assert.Empty(t, messages[0].ContentParts[0].Text)
+
+	plaintext, err := decryptContent(encrypted[0].ContentParts[1].Text, sessionKey)
+	require.NoError(t, err)
+	assert.Equal(t, "private prompt", plaintext)
+
+	raw, err := json.Marshal(encrypted[0])
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"content":[{"type":"text","text":""}`)
+}
+
 func TestInferenceOutputPreservesStreamToolCallIndex(t *testing.T) {
 	var output InferenceOutput
 	err := json.Unmarshal([]byte(`{
@@ -512,4 +541,51 @@ func TestIsLegacyUnsupportedFinishTaskError(t *testing.T) {
 		Message:    "internal error",
 	}))
 	assert.False(t, isLegacyUnsupportedFinishTaskError(assert.AnError))
+}
+
+const testReasoningHistory = "先检查实现。\nThen call the tool.  "
+
+func TestReasoningHistorySerializationAndEncryption(t *testing.T) {
+	// Preserve exact assistant history through JSON, snapshots and encryption without mutating input.
+	var message Message
+	require.NoError(t, json.Unmarshal([]byte(`{"role":"assistant","content":null,"reasoning_content":"先检查实现。\nThen call the tool.  ","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}`), &message))
+	assert.Equal(t, testReasoningHistory, message.ReasoningContent)
+	key := []byte("01234567890123456789012345678901")
+	encrypted, err := encryptOutboundMessages(context.Background(), []Message{message}, key)
+	require.NoError(t, err)
+	raw, err := json.Marshal(encrypted)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "Then call the tool")
+	assert.NotContains(t, string(raw), "lookup")
+	var wire []Message
+	require.NoError(t, json.Unmarshal(raw, &wire))
+	plain, err := decryptContent(wire[0].ReasoningContent, key)
+	require.NoError(t, err)
+	assert.Equal(t, testReasoningHistory, plain)
+	assert.Equal(t, testReasoningHistory, message.ReasoningContent)
+	assert.Equal(t, "call_1", wire[0].ToolCalls[0].ID)
+	req := &ChatCompletionRequest{Messages: []Message{message}}
+	snapshot, err := snapshotHTTPStreamRequest(req)
+	require.NoError(t, err)
+	req.Messages[0].ReasoningContent = "changed"
+	assert.Equal(t, testReasoningHistory, snapshot.Messages[0].ReasoningContent)
+	for _, content := range []string{`""`, `null`} {
+		require.NoError(t, json.Unmarshal([]byte(`{"role":"assistant","content":"","reasoning_content":`+content+`}`), &message))
+		raw, err = json.Marshal(message)
+		require.NoError(t, err)
+		assert.NotContains(t, string(raw), "reasoning_content")
+	}
+	for _, content := range []string{`null`, `"answer"`, `[{"type":"text","text":"answer"}]`} {
+		var original Message
+		require.NoError(t, json.Unmarshal([]byte(`{"role":"assistant","content":`+content+`,"reasoning_content":"history"}`), &original))
+		raw, err := json.Marshal(original)
+		require.NoError(t, err)
+		var decoded Message
+		require.NoError(t, json.Unmarshal(raw, &decoded))
+		assert.Equal(t, original, decoded)
+		assert.Equal(t, "history", decoded.ReasoningContent)
+	}
+	_, err = encryptOutboundMessages(context.Background(), []Message{{Role: "tool", ReasoningContent: "invalid"}}, key)
+	var validation *ValidationError
+	assert.ErrorAs(t, err, &validation)
 }

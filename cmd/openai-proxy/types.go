@@ -15,8 +15,8 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"strconv"
 
 	"github.com/dashscope/dashscope-confidential-maas/sdk"

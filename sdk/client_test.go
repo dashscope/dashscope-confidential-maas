@@ -20,8 +20,9 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -277,12 +278,17 @@ type httpRecoveryTestServer struct {
 	serverPubKeyPEM  string
 
 	mu              sync.Mutex
-	sessionKeys     map[string][]byte
+	sessionKeys     map[httpRecoverySessionKey][]byte
 	keyNegotiations int
 	inferences      int
 	sessionIDs      []string
 	plaintexts      []string
 	ciphertexts     []string
+}
+
+type httpRecoverySessionKey struct {
+	sessionID string
+	keyID     string
 }
 
 func newHTTPRecoveryTestServer(t *testing.T) *httpRecoveryTestServer {
@@ -297,7 +303,7 @@ func newHTTPRecoveryTestServer(t *testing.T) *httpRecoveryTestServer {
 		t:                t,
 		serverSigningKey: serverSigningKey,
 		serverPubKeyPEM:  serverPubKeyPEM,
-		sessionKeys:      make(map[string][]byte),
+		sessionKeys:      make(map[httpRecoverySessionKey][]byte),
 	}
 }
 
@@ -333,7 +339,7 @@ func (s *httpRecoveryTestServer) handleKeyNegotiation(w http.ResponseWriter, r *
 	s.keyNegotiations++
 	sessionKeyID := "key-" + strconv.Itoa(s.keyNegotiations)
 	s.sessionIDs = append(s.sessionIDs, sessionID)
-	s.sessionKeys[sessionID] = sessionKey
+	s.sessionKeys[httpRecoverySessionKey{sessionID: sessionID, keyID: sessionKeyID}] = sessionKey
 	s.mu.Unlock()
 
 	output, err := json.Marshal(KeyNegotiationOutput{
@@ -358,8 +364,10 @@ func (s *httpRecoveryTestServer) recordInferenceRequest(r *http.Request, req das
 	s.t.Helper()
 
 	sessionID := r.Header.Get(dashScopeSessionIDHeader)
+	sessionKeyID, _ := req.Input["session_key_id"].(string)
+	require.NotEmpty(s.t, sessionKeyID)
 	s.mu.Lock()
-	sessionKey := append([]byte(nil), s.sessionKeys[sessionID]...)
+	sessionKey := append([]byte(nil), s.sessionKeys[httpRecoverySessionKey{sessionID: sessionID, keyID: sessionKeyID}]...)
 	s.mu.Unlock()
 	require.NotEmpty(s.t, sessionKey)
 
@@ -379,6 +387,39 @@ func (s *httpRecoveryTestServer) recordInferenceRequest(r *http.Request, req das
 	s.mu.Unlock()
 
 	return sessionKey
+}
+
+// tryRecordInferenceRequest is the lenient recordInferenceRequest: instead
+// of failing the test it reports whether the payload decrypted with the
+// session key the server currently holds, so handlers can mimic the gateway
+// answering 422 to stale keys (e.g. rekeyed concurrently).
+func (s *httpRecoveryTestServer) tryRecordInferenceRequest(r *http.Request, req dashScopeGatewayHTTPRequest) ([]byte, bool) {
+	sessionID := r.Header.Get(dashScopeSessionIDHeader)
+	sessionKeyID, _ := req.Input["session_key_id"].(string)
+	s.mu.Lock()
+	sessionKey := append([]byte(nil), s.sessionKeys[httpRecoverySessionKey{sessionID: sessionID, keyID: sessionKeyID}]...)
+	s.mu.Unlock()
+	if len(sessionKey) == 0 {
+		return nil, false
+	}
+	rawMessages, err := json.Marshal(req.Input["messages"])
+	if err != nil {
+		return nil, false
+	}
+	var messages []Message
+	if err := json.Unmarshal(rawMessages, &messages); err != nil || len(messages) == 0 {
+		return nil, false
+	}
+	plaintext, err := decryptContent(messages[0].Content, sessionKey)
+	if err != nil {
+		return nil, false
+	}
+	s.mu.Lock()
+	s.inferences++
+	s.plaintexts = append(s.plaintexts, plaintext)
+	s.ciphertexts = append(s.ciphertexts, messages[0].Content)
+	s.mu.Unlock()
+	return sessionKey, true
 }
 
 func (s *httpRecoveryTestServer) writeNonStreamInference(w http.ResponseWriter, sessionKey []byte, content string) {
@@ -830,6 +871,7 @@ func TestHTTPStreamRecoveryUsesRequestSnapshotAndFinalReportMetadata(t *testing.
 	}
 	completion, err := client.Chat(context.Background(), req)
 	require.NoError(t, err)
+	assert.Equal(t, "request-before-recovery", completion.InitialRequestID)
 	select {
 	case <-firstStreamStarted:
 	case <-time.After(time.Second):
@@ -1809,4 +1851,264 @@ func TestChatStreamProcessesToolCallDeltaBeforeFinish(t *testing.T) {
 		require.NoError(t, err)
 	default:
 	}
+}
+
+func TestReasoningHistoryClientRoundTrip(t *testing.T) {
+	// Exercise real key negotiation and a two-request tool loop across clients, transports and legacy runtimes.
+	for _, clientKind := range []string{"HTTP", "WebSocket", "Manager"} {
+		for _, stream := range []bool{false, true} {
+			for _, reuse := range []bool{false, true} {
+				if clientKind == "Manager" && !reuse {
+					continue
+				}
+				for _, preserveHistory := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/Stream%t/Reuse%t/PreserveHistory%t", clientKind, stream, reuse, preserveHistory), func(t *testing.T) {
+						state := newHTTPRecoveryTestServer(t)
+						handler := reasoningTestGateway(t, state, clientKind == "WebSocket", func() bool { return preserveHistory })
+						server := httptest.NewServer(handler)
+						defer server.Close()
+						var chat func(context.Context, *ChatCompletionRequest) (*ChatCompletion, error)
+						if clientKind == "Manager" {
+							manager := newSessionManagerForTest(t, server.URL, state, nil)
+							defer manager.Close()
+							chat = func(ctx context.Context, req *ChatCompletionRequest) (*ChatCompletion, error) {
+								return manager.Chat(ctx, "test-model", http.Header{"X-Session-Affinity": []string{"reasoning-test"}}, req)
+							}
+						} else {
+							endpoint := server.URL + "/api/v1/services"
+							if clientKind == "WebSocket" {
+								endpoint = "ws" + strings.TrimPrefix(server.URL, "http")
+							}
+							client, err := NewClient(&Options{Endpoint: endpoint, APIKey: "test", Model: "test-model", ReuseSession: reuse, DisableTransparencyReport: true})
+							require.NoError(t, err)
+							defer client.Close()
+							client.addPubKeyCache(state.serverPubKeyPEM, &AttestationResult{VerifiedAt: time.Now()})
+							chat = client.Chat
+						}
+						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+						defer cancel()
+						req := &ChatCompletionRequest{Stream: stream, Messages: []Message{{Role: "user", Content: "check the implementation"}}}
+						first, err := chat(ctx, req)
+						require.NoError(t, err)
+						history := collectReasoningTestResponse(t, first, stream)
+						assert.Equal(t, testReasoningHistory, history.ReasoningContent)
+						require.Len(t, history.ToolCalls, 1)
+						req.Messages = append(req.Messages, history, Message{Role: "tool", ToolCallID: "call_1", Content: "tool result"})
+						second, err := chat(ctx, req)
+						require.NoError(t, err)
+						result := collectReasoningTestResponse(t, second, stream)
+						assert.Equal(t, "done", result.Content)
+						state.mu.Lock()
+						defer state.mu.Unlock()
+						assert.Equal(t, 2, state.inferences, "legacy runtimes may ignore history without failing the request")
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestReasoningHistoryRecoveryAllowsLegacyRuntime(t *testing.T) {
+	// Recovery onto a legacy runtime succeeds even when it ignores encrypted reasoning history.
+	for _, managerMode := range []bool{false, true} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("Manager%t/Stream%t", managerMode, stream), func(t *testing.T) {
+				state := newHTTPRecoveryTestServer(t)
+				negotiations := 0
+				gateway := reasoningTestGateway(t, state, false, func() bool { return false })
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					raw := json.NewDecoder(r.Body)
+					var req dashScopeGatewayHTTPRequest
+					require.NoError(t, raw.Decode(&req))
+					if req.Input["action"] == "key_negotiation" {
+						negotiations++
+					}
+					if req.Input["action"] == "inference" && negotiations == 1 {
+						if stream {
+							w.Header().Set("Content-Type", "text/event-stream")
+							fmt.Fprint(w, "event:error\n:HTTP_STATUS/422\ndata:{\"code\":\"SessionKeyUnavailable\",\"message\":\"Session key unavailable\"}\n\n")
+						} else {
+							writeSessionUnavailable(w)
+						}
+						return
+					}
+					body, err := json.Marshal(req)
+					require.NoError(t, err)
+					r.Body = io.NopCloser(strings.NewReader(string(body)))
+					gateway.ServeHTTP(w, r)
+				}))
+				defer server.Close()
+				var chat func(context.Context, *ChatCompletionRequest) (*ChatCompletion, error)
+				if managerMode {
+					manager := newSessionManagerForTest(t, server.URL, state, nil)
+					defer manager.Close()
+					chat = func(ctx context.Context, req *ChatCompletionRequest) (*ChatCompletion, error) {
+						return manager.Chat(ctx, "test-model", nil, req)
+					}
+				} else {
+					client, err := NewClient(&Options{Endpoint: server.URL + "/api/v1/services", APIKey: "test", Model: "test-model", DisableTransparencyReport: true})
+					require.NoError(t, err)
+					defer client.Close()
+					client.addPubKeyCache(state.serverPubKeyPEM, &AttestationResult{VerifiedAt: time.Now()})
+					chat = client.Chat
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				completion, err := chat(ctx, &ChatCompletionRequest{Stream: stream, Messages: []Message{
+					{Role: "user", Content: "check the implementation"},
+					{Role: "assistant", ReasoningContent: testReasoningHistory},
+					{Role: "tool", ToolCallID: "call_1", Content: "tool result"},
+				}})
+				require.NoError(t, err)
+				result := collectReasoningTestResponse(t, completion, stream)
+				assert.Equal(t, "done", result.Content)
+				assert.Equal(t, 2, negotiations)
+			})
+		}
+	}
+}
+
+func collectReasoningTestResponse(t *testing.T, c *ChatCompletion, stream bool) Message {
+	t.Helper()
+	result := Message{Role: "assistant"}
+	if !stream {
+		result.Content = c.Content
+		result.ReasoningContent = c.ReasoningContent
+		result.ToolCalls = c.ToolCalls
+		return result
+	}
+	for chunk := range c.Chunks {
+		result.Content += chunk.Content
+		result.ReasoningContent += chunk.ReasoningContent
+		for _, call := range chunk.ToolCalls {
+			result.ToolCalls = append(result.ToolCalls, ToolCall{ID: call.ID, Type: call.Type, Function: FunctionCall{Name: call.Name, Arguments: call.Arguments}})
+		}
+	}
+	require.NoError(t, c.Error)
+	return result
+}
+
+func reasoningTestGateway(t *testing.T, state *httpRecoveryTestServer, ws bool, preserveHistory func() bool) http.Handler {
+	t.Helper()
+	negotiate := func(r *http.Request, req dashScopeGatewayHTTPRequest) dashScopeGatewayHTTPResponse {
+		recorder := httptest.NewRecorder()
+		state.handleKeyNegotiation(recorder, r, req)
+		var response dashScopeGatewayHTTPResponse
+		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+		return response
+	}
+	infer := func(req dashScopeGatewayHTTPRequest, key []byte) []dashScopeGatewayHTTPResponse {
+		var messages []Message
+		raw, err := json.Marshal(req.Input["messages"])
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(raw, &messages))
+		state.mu.Lock()
+		state.inferences++
+		state.mu.Unlock()
+		var plaintext Message
+		if len(messages) == 1 {
+			plaintext = Message{Role: "assistant", ReasoningContent: testReasoningHistory, ToolCalls: []ToolCall{{ID: "call_1", Type: "function", Function: FunctionCall{Name: "lookup", Arguments: "{}"}}}}
+		} else {
+			require.Len(t, messages, 3)
+			assert.NotContains(t, string(raw), "Then call the tool")
+			require.NotEmpty(t, messages[1].ReasoningContent)
+			if preserveHistory() {
+				history, err := decryptContent(messages[1].ReasoningContent, key)
+				require.NoError(t, err)
+				assert.Equal(t, testReasoningHistory, history)
+			} else {
+				// Emulate a legacy runtime that clears request-side history before inference.
+				messages[1].ReasoningContent = ""
+				assert.Empty(t, messages[1].ReasoningContent)
+			}
+			tool, err := decryptContent(messages[2].Content, key)
+			require.NoError(t, err)
+			assert.Equal(t, "tool result", tool)
+			assert.Equal(t, "call_1", messages[2].ToolCallID)
+			plaintext = Message{Role: "assistant", Content: "done"}
+		}
+		encrypted, err := encryptOutboundMessages(context.Background(), []Message{plaintext}, key)
+		require.NoError(t, err)
+		message := &ResponseMessage{Role: "assistant", Content: encrypted[0].Content, ReasoningContent: encrypted[0].ReasoningContent, ToolCalls: encrypted[0].ToolCalls}
+		finish := "stop"
+		if len(plaintext.ToolCalls) > 0 {
+			finish = "tool_calls"
+		}
+		choice := InferenceChoice{Message: message, FinishReason: finish}
+		if req.Parameters["stream"] == true {
+			choice.Message = nil
+			choice.Delta = message
+		}
+		output, err := json.Marshal(InferenceOutput{ProtocolVersion: 1, Choices: []InferenceChoice{choice}})
+		require.NoError(t, err)
+		responses := []dashScopeGatewayHTTPResponse{{Output: output, Usage: json.RawMessage(`{}`)}}
+		if req.Parameters["stream"] == true && plaintext.ReasoningContent != "" {
+			// Encrypt independent reasoning deltas to exercise ordered stream reconstruction.
+			first, err := encryptContent("先检查实现。\n", key)
+			require.NoError(t, err)
+			second, err := encryptContent("Then call the tool.  ", key)
+			require.NoError(t, err)
+			message.ReasoningContent = second
+			responses[0].Output, err = json.Marshal(InferenceOutput{ProtocolVersion: 1, Choices: []InferenceChoice{choice}})
+			require.NoError(t, err)
+			prefix, err := json.Marshal(InferenceOutput{ProtocolVersion: 1, Choices: []InferenceChoice{{Delta: &ResponseMessage{ReasoningContent: first}}}})
+			require.NoError(t, err)
+			responses = append([]dashScopeGatewayHTTPResponse{{Output: prefix}}, responses...)
+		}
+		return responses
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ws {
+			var req dashScopeGatewayHTTPRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			if req.Input["action"] == "key_negotiation" {
+				require.NoError(t, json.NewEncoder(w).Encode(negotiate(r, req)))
+				return
+			}
+			state.mu.Lock()
+			key := state.sessionKeys[httpRecoverySessionKey{sessionID: r.Header.Get(dashScopeSessionIDHeader), keyID: req.Input["session_key_id"].(string)}]
+			state.mu.Unlock()
+			for _, resp := range infer(req, key) {
+				if req.Parameters["stream"] == true {
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprintf(w, "data: %s\n\n", mustMarshalString(t, resp))
+				} else {
+					require.NoError(t, json.NewEncoder(w).Encode(resp))
+				}
+			}
+			return
+		}
+		upgrader := websocket.Upgrader{}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		require.NoError(t, err)
+		defer conn.Close()
+		var key []byte
+		for {
+			var msg DashScopeMessage
+			if err := conn.ReadJSON(&msg); err != nil {
+				return
+			}
+			action, _ := msg.Payload.Input["action"].(string)
+			if action == "stop" || msg.Header.Action == "finish-task" {
+				require.NoError(t, conn.WriteJSON(DashScopeMessage{Header: DashScopeHeader{Event: "task-finished", StatusCode: 200}}))
+				return
+			}
+			req := dashScopeGatewayRequestFromMessage(&msg)
+			if action == "key_negotiation" {
+				r.Header.Set(dashScopeSessionIDHeader, msg.Header.TaskID)
+				resp := negotiate(r, *req)
+				var output KeyNegotiationOutput
+				require.NoError(t, json.Unmarshal(resp.Output, &output))
+				state.mu.Lock()
+				key = state.sessionKeys[httpRecoverySessionKey{sessionID: msg.Header.TaskID, keyID: output.SessionKeyID}]
+				state.mu.Unlock()
+				require.NoError(t, conn.WriteJSON(DashScopeMessage{Header: DashScopeHeader{Event: "task-started", StatusCode: 200}}))
+				require.NoError(t, conn.WriteJSON(DashScopeMessage{Header: DashScopeHeader{Event: "result-generated", StatusCode: 200}, Payload: DashScopePayload{Output: resp.Output}}))
+			} else {
+				for _, resp := range infer(*req, key) {
+					require.NoError(t, conn.WriteJSON(DashScopeMessage{Header: DashScopeHeader{Event: "result-generated", StatusCode: 200}, Payload: DashScopePayload{Output: resp.Output, Usage: resp.Usage}}))
+				}
+			}
+		}
+	})
 }

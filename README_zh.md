@@ -8,7 +8,7 @@ CMaaS（Confidential Model as a Service，机密推理服务）是一套基于�
 
 系统从以下三个关键维度构建信任：**安全通道（Secure Channel）** 提供端到端加密的通信链路；**可证明节点（Attested Node）** 提供可验证的执行环境；**可验证代码（Verified Code）** 提供可审计的软件供应链证明。三者共同提供完整的安全保证：
 
-- **端到端加密**：在 HTTPS 之上建立业务层加密通道，覆盖从客户端到机密推理节点的完整链路。每台节点随机生成根私钥用于会话密钥协商，每次会话独立派生临时密钥；所有密钥仅驻留于加密的易失性存储中，不落盘、不持久化，会话结束即销毁
+- **端到端加密**：在 HTTPS 之上建立从客户端到机密推理节点的业务层加密通道。每台 TEE 节点随机生成根私钥用于会话密钥协商，每次会话派生临时密钥。所有密钥保存在客户端内存及节点的 TEE 保护内存中，SDK 和推理服务不会将其持久化到磁盘
 - **安全加固与度量**：依托芯片级硬件隔离与软件加固双重机制，对启动链路及运行时环境实施全链路度量；块存储层面，根分区基于 Merkle Tree 机制保障完整性，数据分区采用一次性密钥加密保障机密性
 - **软硬件透明度**：客户端直接访问 TEE 厂商验证硬件生成的远程证明报告真实性，并检查透明日志服务以确认服务端软件制品的完整性
 
@@ -26,7 +26,7 @@ CMaaS 客户端 SDK 将各类安全加固机制的复杂性抽象为简单易用
 - **Anthropic 兼容代理** (`cmd/anthropic-proxy/`)：基于 SDK 的 HTTP 服务，对外暴露 `/v1/messages`，使 Anthropic SDK 和 Claude Code 仅需修改 `base_url` 即可接入机密推理服务
 - **审计工具** (`cmd/cmaas-audit/`)：用于离线验证本地透明度报告
 
-SDK 通过高层 `Client` API 在内部对以下几方面进行管理：
+SDK 在内部对以下几方面进行管理：
 
 1. **传输管理**：管理百炼 HTTP/SSE 链路的同节点路由、并发请求与自动会话恢复
 2. **TEE 远程证明**：验证 TEE Quote 签名与 EventLog 完整性，并通过公钥缓存降低负载均衡部署下的开销
@@ -68,23 +68,35 @@ bin/cmaas-client \
 
 ### 快速开始（SDK）
 
+SDK 提供 `Client` 和 `SessionManager` 两套 API，均支持远程证明、请求加密与响应解密。
+
 `ChatCompletionRequest` 的采样参数（如 `Temperature`、`TopP`、`MaxTokens`）沿用 OpenAI Chat Completion API 的命名习惯，便于上手。SDK 同时支持函数/工具调用（`Tools`、`ToolChoice`、`ParallelToolCalls`）、推理类（reasoning）模型（`ReasoningContent`/`Reasoning` 字段以及 `ThinkingTokenBudget`），并通过统一的 `Chunks` 流式通道返回文本、推理、logprobs 和工具调用增量。
 
+#### Client
+
+`Client` 在初始化时指定模型，后续通过 `Chat` 发起推理请求。
+
 ```go
-client, _ := sdk.NewClient(&sdk.Options{
+client, err := sdk.NewClient(&sdk.Options{
     Endpoint: "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services", // 百炼网关 endpoint 地址
     APIKey:   os.Getenv("DASHSCOPE_API_KEY"),                                   // 百炼 API Key
     Model:    "<code>",                                                         // 百炼上的模型名
 })
+if err != nil {
+    return err
+}
 defer client.Close()
 
-completion, _ := client.Chat(context.Background(), &sdk.ChatCompletionRequest{
+completion, err := client.Chat(context.Background(), &sdk.ChatCompletionRequest{
     Messages: []sdk.Message{
         {Role: "user", Content: "What is confidential computing?"},
     },
     MaxTokens:   sdk.Int(2048),   // 最大响应 token 数（按需调整）
     Temperature: sdk.Float(0.7),  // 采样温度（按需调整）
 })
+if err != nil {
+    return err
+}
 
 // 已解密的推理结果
 fmt.Println("Response:", completion.Content)
@@ -94,15 +106,46 @@ fmt.Printf("Verified At: %v\n", completion.Attestation.VerifiedAt)
 fmt.Printf("TEE Type: %s\n", completion.Attestation.Bundle.TEEType)
 ```
 
-#### 流式推理
+#### SessionManager
+
+`SessionManager` 支持在每次 `Chat` 调用时指定模型，并按模型和请求的亲和标识管理加密会话。同一模型、同一亲和标识下的请求会尽量复用会话，以减少重复密钥协商并提供亲和性路由。
 
 ```go
-completion, _ := client.Chat(ctx, &sdk.ChatCompletionRequest{
+manager, err := sdk.NewSessionManager(&sdk.SessionManagerOptions{
+    Options: sdk.Options{
+        Endpoint: "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services",
+        APIKey:   os.Getenv("DASHSCOPE_API_KEY"),
+    },
+})
+if err != nil {
+    return err
+}
+defer manager.Close()
+
+completion, err := manager.Chat(context.Background(), "<code>", nil, &sdk.ChatCompletionRequest{
+    Messages: []sdk.Message{{Role: "user", Content: "What is confidential computing?"}},
+    MaxTokens: sdk.Int(2048),
+})
+if err != nil {
+    return err
+}
+fmt.Println("Response:", completion.Content)
+```
+
+#### 流式推理
+
+两套 API 均通过设置 `Stream: true` 启用流式输出，并通过 `Chunks` 返回增量结果。以下以 `Client` 为例；使用 `SessionManager` 时，将调用替换为 `manager.Chat(ctx, model, nil, req)`，结果处理方式相同。
+
+```go
+completion, err := client.Chat(ctx, &sdk.ChatCompletionRequest{
     Messages: []sdk.Message{{Role: "user", Content: "Write a story"}},
     Stream:   true,
     MaxTokens:   sdk.Int(2048),
     Temperature: sdk.Float(0.7),
 })
+if err != nil {
+    return err
+}
 
 // 从统一流式通道中读取并打印文本
 for chunk := range completion.Chunks {
@@ -118,19 +161,19 @@ fmt.Printf("Verified At: %v\n", completion.Attestation.VerifiedAt)
 fmt.Printf("TEE Type: %s\n", completion.Attestation.Bundle.TEEType)
 ```
 
-应持续读取 `Chunks` 直至通道关闭，随后检查 `completion.Error`。如果需要提前停止读取，应取消该请求的 context；`Client.Close()` 会取消该客户端上所有尚未结束的流式请求，并在相关透明审计报告写入完成后返回。
+应持续读取 `Chunks` 直至通道关闭，随后检查 `completion.Error`。提前停止读取时，应取消请求 context。两套 API 的 `Close()` 均会取消尚未结束的流式请求，并在相关透明审计报告写入完成后返回。
 
 更多用法可参考独立示例：[思考模式](examples/reasoning/main.go)和[工具调用](examples/streaming-tools/main.go)。
 
 #### SDK 配置项
 
-当前 SDK 通过一个简洁的 `Options` 结构体进行配置：
+以下为 `Options` 的常用配置。`Client` 直接使用 `Options`；`SessionManager` 通过 `SessionManagerOptions.Options` 设置相同的网关、安全验证与审计配置。`Model` 仅由 `Client` 在初始化时设置，`SessionManager` 的模型在每次 `Chat` 调用时指定。
 
 ```go
-sdk.NewClient(&sdk.Options{
+type Options struct {
     Endpoint string     // 百炼网关 endpoint 地址（必填）
     APIKey   string     // 百炼 API Key（必填）
-    Model    string     // 百炼上的模型名（必填）
+    Model    string     // 百炼上的模型名（Client API 必填）
 
     PubKeyCacheTTL           time.Duration // 服务端公钥缓存 TTL（默认 12h，-1 表示禁用）
     GatewayExtraHeaders      http.Header   // 访问百炼网关时附加的自定义 Header
@@ -141,7 +184,7 @@ sdk.NewClient(&sdk.Options{
     NoPromptInTransparencyReport bool                     // 本地透明审计报告中不包含 prompt
 
     AllowAttestationFallback bool // 允许远程证明失败时自动降级（默认 false）
-})
+}
 ```
 
 **字段详解**：
@@ -152,7 +195,7 @@ sdk.NewClient(&sdk.Options{
 
 - **`GatewayExtraHeaders`**：附加到百炼网关请求的 Header。
 
-- **`TransparencyLogs`**：配置可信透明日志实例。为空时使用 SDK 内置的 Sigstore Rekor 配置。
+- **`TransparencyLogs`**：配置可信透明日志实例。为空时使用 SDK 内置的 Rekor 配置。
 
 - **`TransparencyReportDir`**：指定可审计的透明报告存储目录。为空时使用各操作系统的默认目录：
   - macOS：`~/Library/Application Support/dashscope-confidential-maas/transparency-reports/`
@@ -165,6 +208,13 @@ sdk.NewClient(&sdk.Options{
 
 - **`AllowAttestationFallback`**：默认关闭。开启后，允许在远程证明报告、透明日志或度量验证失败时进行降级。临时密钥签名验证和密钥派生仍然强制执行，但返回结果的 `VerifiedAt` 为零值。
 
+**SessionManager 会话配置**：
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `SessionsPerModel` | `8192` | 每模型最大缓存会话数，超出后按 LRU 淘汰 |
+| `SessionTTL` | `480s` | 会话空闲过期时间 |
+
 **环境变量**：
 
 以下环境变量对基于 SDK 构建的应用生效。
@@ -172,15 +222,19 @@ sdk.NewClient(&sdk.Options{
 - **`CMAAS_GATEWAY_EXTRA_HEADERS`**：设置访问百炼网关时附加的 Header，格式为逗号分隔的 `name=value`，优先级低于 `GatewayExtraHeaders`。
 - **`CMAAS_DEBUG`**：设为 `true` 可启用 SDK 诊断日志；两个代理还会记录完整的明文 HTTP 请求体与响应体。
 
+#### 会话亲和
+
+`SessionManager` 支持基于常用 Agent 的会话标识与请求前缀等内容自动生成会话亲和标识，从而尽量保持相关请求的亲和性。
+
+如需显式指定会话亲和标识，可设置 `X-DashScope-CMaaS-Proxy-Affinity`：直接使用 SDK 时通过 `Chat` 的 `headers` 参数传入，使用代理时通过 HTTP 请求头传入。
+
 ### 协议兼容 HTTP 代理
 
-针对已经基于 OpenAI 或 Anthropic 协议构建的集成场景，本仓库提供两个基于 SDK 的本地 HTTP 代理。每个 worker 持有一个独立的 CMaaS 客户端，其会话内请求会被尽量路由到同一个后端节点。
+针对已经基于 OpenAI 或 Anthropic 协议构建的集成场景，本仓库提供两个基于 SDK 的本地 HTTP 代理。自 v0.3.2 起，本地兼容代理默认基于 `SessionManager` API 进行构建（替代原有基于 `Client` API 构建的版本）。
 
 > **注意**：两个代理会处理明文 API 请求，必须运行在用户的可信环境中。
 
-两个代理默认均监听 `127.0.0.1:8080`，默认 worker 数量均为 32。同一主机同时运行两个代理时，需要通过 `--listen` 为其中一个指定不同端口。如需允许其他主机访问，必须通过 `--listen` 显式指定非回环地址（例如 `0.0.0.0:8080`），并配置网络访问控制，避免将未受保护的代理服务直接暴露到不可信网络。
-
-`X-DashScope-CMaaS-Proxy-Affinity` 请求头可用于让具有相同标识的请求选择同一个代理 worker；未设置时按轮询选择。该请求头只用于亲和性路由，不作为鉴权或租户隔离边界。
+两个代理默认均监听 `127.0.0.1:8080`。同一主机同时运行两个代理时，需要通过 `--listen` 为其中一个指定不同端口。如需允许其他主机访问，必须通过 `--listen` 显式指定非回环地址（例如 `0.0.0.0:8080`），并配置网络访问控制，避免将未受保护的代理服务直接暴露到不可信网络。
 
 #### OpenAI 兼容代理 (`cmd/openai-proxy/`)
 
@@ -193,29 +247,32 @@ make openai-proxy
 export DASHSCOPE_API_KEY=your_api_key
 bin/openai-proxy \
   --endpoint https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services \
-  --model    <code> \
-  --listen   127.0.0.1:8080 \
-  --workers  32
+  --listen   127.0.0.1:8080
 ```
 
 提供的端点：
 
 - `POST /v1/chat/completions`  —— OpenAI Chat Completions（支持流式与非流式）
-- `GET  /v1/models`            —— 极简模型列表
 
 参数：
 
 | 参数 | 是否必填 | 默认值 | 说明 |
 |------|----------|--------|------|
 | `--endpoint`  | 是 | *(无)*  | 百炼网关 endpoint 地址 |
-| `--model`     | 是 | *(无)*  | 用于网关路由的模型名 |
-| `--served-model-name` | 否 | `--model` | 对 API 客户端暴露的模型名 |
+| `--model` | 否 | *(无)* | 模型列表，多个名称用逗号分隔 |
+| `--served-model-name` | 否 | *(无)* | 模型别名，仅支持单模型配置 |
 | `--listen`    | 否 | `127.0.0.1:8080` | HTTP 监听地址；如需远程访问须显式指定非回环地址 |
-| `--workers`   | 否 | `32`    | CMaaS 客户端数量（每个客户端对应一条固定后端路由链路） |
-| `--max-concurrency` | 否 | `0` | HTTP 后端最大并发数（`0` 表示不限制） |
+| `--sessions-per-model` | 否 | `8192` | 每模型最多缓存的会话数 |
+| `--session-ttl` | 否 | `480s` | 空闲会话过期时间 |
+| `--workers` | 否 | `0` | 已不生效 |
+| `--max-concurrency` | 否 | `0` | 最大并发请求数，`0` 表示不限制 |
 | `--cache-ttl` | 否 | `12h`   | 服务端公钥缓存 TTL（`0` 表示禁用） |
 | `--transparency-report-dir` | 否 | 随操作系统而定 | 本地透明审计报告的保存目录 |
 | `--no-prompt-in-transparency-report` | 否 | `false` | 本地透明审计报告中不包含 prompt |
+
+> **参数与接口移除变更提示**：自 v0.3.2 版本起，`--model`、`--served-model-name` 和 `--workers` 参数已不推荐再使用。自 v0.4.0 版本将移除这三个参数及 `/v1/models`、`/models` 接口。
+>
+> 自 v0.3.2 版本起，推理模型由每次请求的 `model` 指定，不受 `--model` 列表限制。
 
 启动前需要在环境中设置 `DASHSCOPE_API_KEY`。
 
@@ -265,15 +322,12 @@ make anthropic-proxy
 export DASHSCOPE_API_KEY=your_api_key
 bin/anthropic-proxy \
   --endpoint https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services \
-  --model    <code> \
-  --listen   127.0.0.1:8080 \
-  --workers  32
+  --listen   127.0.0.1:8080
 ```
 
 提供的端点：
 
 - `POST /v1/messages` —— Anthropic Messages API（支持流式与非流式）
-- `GET  /v1/models`   —— 仅包含 `--model` 参数所指模型的列表
 
 参数与 OpenAI 代理基本一致，同样需要在环境中设置 `DASHSCOPE_API_KEY`。
 
@@ -306,11 +360,13 @@ resp = client.messages.create(
 print(resp.content[0].text)
 ```
 
-两个代理在日志中都会打印每个请求的关联 ID（`chatcmpl-…` / `msg_…`），并与 `request_id` 或 `task_id` 一起输出，便于问题排查。
+两个代理在日志中都会打印本地生成的 `local_request_id`，并在获取到网关返回的 `request_id` 时一并记录，便于问题排查。
 
 **环境变量**：
 
 - **`CMAAS_ALLOW_ATTESTATION_FALLBACK`**：设为 `true` 可开启远程证明验证降级，默认关闭。启用时代理会输出安全告警。
+
+### 远程证明与离线审计
 
 #### 远程证明结果
 

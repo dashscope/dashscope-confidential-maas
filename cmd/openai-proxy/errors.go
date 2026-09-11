@@ -15,9 +15,9 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"net/http"
 
 	"github.com/dashscope/dashscope-confidential-maas/sdk"
@@ -80,24 +80,6 @@ func newOpenAIErrorResponse(status int, message, code, requestID string) openAIE
 		ID:        "chatcmpl-" + requestID,
 		RequestID: requestID,
 	}
-}
-
-func writeOpenAIModelNotFoundError(w http.ResponseWriter, model string) {
-	requestID := uuid.New().String()
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusBadRequest)
-	_ = json.NewEncoder(w).Encode(struct {
-		Error     openAIError `json:"error"`
-		RequestID string      `json:"request_id"`
-	}{
-		Error: openAIError{
-			Message: fmt.Sprintf("The model `%s` does not exist or you do not have access to it.", model),
-			Type:    "invalid_request_error",
-			Param:   nil,
-			Code:    "model_not_found",
-		},
-		RequestID: requestID,
-	})
 }
 
 func sdkErrorContract(err error, requestID string) (int, string, string, string) {

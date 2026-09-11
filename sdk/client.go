@@ -84,6 +84,32 @@ type Client struct {
 	transport clientTransport
 }
 
+// resolveGatewayExtraHeaders merges the CMAAS_GATEWAY_EXTRA_HEADERS
+// environment variable with optionHeaders, with option entries overriding
+// environment entries of the same canonical name. Malformed environment
+// values and invalid headers fail fast. Shared by NewClient and NewSessionManager
+// so both construction paths honor identical semantics.
+func resolveGatewayExtraHeaders(optionHeaders http.Header) (http.Header, error) {
+	merged, err := utils.ParseExtraHeaders(os.Getenv(gatewayExtraHeadersEnv))
+	if err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", gatewayExtraHeadersEnv, err)
+	}
+	seen := make(map[string]struct{}, len(optionHeaders))
+	for name, values := range optionHeaders {
+		canonicalName := http.CanonicalHeaderKey(name)
+		if _, exists := seen[canonicalName]; exists {
+			return nil, fmt.Errorf("invalid GatewayExtraHeaders: duplicate HTTP header name %q", canonicalName)
+		}
+		seen[canonicalName] = struct{}{}
+		merged.Del(canonicalName)
+		merged[canonicalName] = append([]string(nil), values...)
+	}
+	if err := utils.ValidateExtraHeaders(merged); err != nil {
+		return nil, fmt.Errorf("invalid GatewayExtraHeaders: %w", err)
+	}
+	return merged, nil
+}
+
 // NewClient creates a new CMaaS client for the Model Studio gateway.
 func NewClient(opts *Options) (*Client, error) {
 	if opts == nil {
@@ -99,22 +125,9 @@ func NewClient(opts *Options) (*Client, error) {
 		return nil, fmt.Errorf("model is required")
 	}
 
-	gatewayExtraHeaders, err := utils.ParseExtraHeaders(os.Getenv(gatewayExtraHeadersEnv))
+	gatewayExtraHeaders, err := resolveGatewayExtraHeaders(opts.GatewayExtraHeaders)
 	if err != nil {
-		return nil, fmt.Errorf("invalid %s: %w", gatewayExtraHeadersEnv, err)
-	}
-	optionHeaderNames := make(map[string]struct{}, len(opts.GatewayExtraHeaders))
-	for name, values := range opts.GatewayExtraHeaders {
-		canonicalName := http.CanonicalHeaderKey(name)
-		if _, exists := optionHeaderNames[canonicalName]; exists {
-			return nil, fmt.Errorf("invalid GatewayExtraHeaders: duplicate HTTP header name %q", canonicalName)
-		}
-		optionHeaderNames[canonicalName] = struct{}{}
-		gatewayExtraHeaders.Del(canonicalName)
-		gatewayExtraHeaders[canonicalName] = append([]string(nil), values...)
-	}
-	if err := utils.ValidateExtraHeaders(gatewayExtraHeaders); err != nil {
-		return nil, fmt.Errorf("invalid GatewayExtraHeaders: %w", err)
+		return nil, err
 	}
 
 	httpEndpoint := isHTTPEndpoint(opts.Endpoint)

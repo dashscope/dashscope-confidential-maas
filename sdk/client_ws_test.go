@@ -16,8 +16,8 @@ package sdk
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"

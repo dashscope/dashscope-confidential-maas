@@ -8,7 +8,7 @@ CMaaS (Confidential Model as a Service) is an attested inference solution built 
 
 The system builds trust through three key dimensions: **Secure Channel** for end-to-end encrypted communication, **Attested Node** for verifiable execution environment, and **Verified Code** for auditable software provenance. Together, these dimensions provide comprehensive security guarantees:
 
-- **End-to-End Encryption** An application-layer secure channel is established on top of HTTPS, encrypting the entire communication path from the client to the confidential inference node. Each node generates a random root private key for session key negotiation, with a unique ephemeral key derived for every session. All keys reside exclusively in encrypted volatile memory, are never persisted to disk, and are destroyed upon session termination.
+- **End-to-End Encryption** An application-layer secure channel is established on top of HTTPS between the client and the confidential inference node. Each TEE node generates a random root private key for session key negotiation, with an ephemeral key derived for each session. All keys are held in memory on their respective side: client memory or the node's TEE-protected memory. Neither the SDK nor the inference service persists them to disk.
 
 - **Security Hardening & Integrity Measurement** Leveraging a dual-layered defense of chip-level hardware isolation and software hardening, the system performs full-stack integrity measurement of the boot chain and runtime environment. At the block storage level, the root partition's integrity is protected by a Merkle Tree, while the data partition is encrypted with one-time keys to ensure confidentiality.
 
@@ -28,7 +28,7 @@ The CMaaS Client SDK abstracts the complexity of various security hardening into
 - **Anthropic-Compatible Proxy** (`cmd/anthropic-proxy/`): HTTP server that exposes `/v1/messages` for the Anthropic Messages API, so Anthropic SDKs and Claude Code can target the confidential inference service by only changing `base_url`
 - **Audit Tool** (`cmd/cmaas-audit/`): Offline verification of local transparency reports
 
-The SDK provides a high-level `Client` API that manages the following areas:
+The SDK manages the following areas:
 
 1. **Transport Management**: Manages same-node routing, concurrent requests, and automatic session recovery over the Model Studio HTTP/SSE path
 2. **TEE Attestation**: Verifies TEE Quote signatures and EventLog integrity, with public key caching to reduce overhead in load-balanced deployments
@@ -70,23 +70,35 @@ bin/cmaas-client \
 
 ### Quick Start (SDK)
 
+The SDK provides `Client` and `SessionManager` APIs, both with attestation, request encryption, and response decryption.
+
 The `ChatCompletionRequest` sampling parameters (e.g. `Temperature`, `TopP`, `MaxTokens`) follow the naming conventions of the OpenAI Chat Completion API for familiarity. The SDK also supports function/tool calling (`Tools`, `ToolChoice`, `ParallelToolCalls`), reasoning models (`ReasoningContent`/`Reasoning` fields and `ThinkingTokenBudget`), and text, reasoning, logprobs, and tool-call fragments through the unified `Chunks` streaming channel.
 
+#### Client
+
+`Client` selects a model at initialization and sends inference requests through `Chat`.
+
 ```go
-client, _ := sdk.NewClient(&sdk.Options{
+client, err := sdk.NewClient(&sdk.Options{
     Endpoint: "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services", // Model Studio gateway endpoint
     APIKey:   os.Getenv("DASHSCOPE_API_KEY"),                                  // Model Studio API key
     Model:    "<code>",                                                        // Model code on Model Studio
 })
+if err != nil {
+    return err
+}
 defer client.Close()
 
-completion, _ := client.Chat(context.Background(), &sdk.ChatCompletionRequest{
+completion, err := client.Chat(context.Background(), &sdk.ChatCompletionRequest{
     Messages: []sdk.Message{
         {Role: "user", Content: "What is confidential computing?"},
     },
     MaxTokens:   sdk.Int(2048),   // maximum response tokens (adjust as-needed)
     Temperature: sdk.Float(0.7),  // temperature (adjust as needed)
 })
+if err != nil {
+    return err
+}
 
 // Decrypted inference result
 fmt.Println("Response:", completion.Content)
@@ -96,15 +108,46 @@ fmt.Printf("Verified At: %v\n", completion.Attestation.VerifiedAt)
 fmt.Printf("TEE Type: %s\n", completion.Attestation.Bundle.TEEType)
 ```
 
-#### Streaming Inference
+#### SessionManager
+
+`SessionManager` accepts a model on each `Chat` call and manages encrypted sessions by model and request affinity. Requests with the same model and affinity reuse a session whenever possible, reducing repeated key negotiation and providing affinity routing.
 
 ```go
-completion, _ := client.Chat(ctx, &sdk.ChatCompletionRequest{
+manager, err := sdk.NewSessionManager(&sdk.SessionManagerOptions{
+    Options: sdk.Options{
+        Endpoint: "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services",
+        APIKey:   os.Getenv("DASHSCOPE_API_KEY"),
+    },
+})
+if err != nil {
+    return err
+}
+defer manager.Close()
+
+completion, err := manager.Chat(context.Background(), "<code>", nil, &sdk.ChatCompletionRequest{
+    Messages: []sdk.Message{{Role: "user", Content: "What is confidential computing?"}},
+    MaxTokens: sdk.Int(2048),
+})
+if err != nil {
+    return err
+}
+fmt.Println("Response:", completion.Content)
+```
+
+#### Streaming Inference
+
+Both APIs enable streaming with `Stream: true` and return incremental results through `Chunks`. The example below uses `Client`; for `SessionManager`, replace the call with `manager.Chat(ctx, model, nil, req)`. Result handling is the same.
+
+```go
+completion, err := client.Chat(ctx, &sdk.ChatCompletionRequest{
     Messages: []sdk.Message{{Role: "user", Content: "Write a story"}},
     Stream:   true,
     MaxTokens:   sdk.Int(2048),
     Temperature: sdk.Float(0.7),
 })
+if err != nil {
+    return err
+}
 
 // Read and print text from the unified streaming channel
 for chunk := range completion.Chunks {
@@ -120,19 +163,19 @@ fmt.Printf("Verified At: %v\n", completion.Attestation.VerifiedAt)
 fmt.Printf("TEE Type: %s\n", completion.Attestation.Bundle.TEEType)
 ```
 
-Consume `Chunks` until the channel closes, then check `completion.Error`. If you stop reading early, cancel the request context; `Client.Close()` cancels all unfinished streaming requests made by that client and waits for their related transparency audit reports before returning.
+Consume `Chunks` until the channel closes, then check `completion.Error`. Cancel the request context if you stop reading early. Both APIs cancel unfinished streams on `Close()` and wait for their related transparency audit reports to finish writing before returning.
 
 See the standalone examples for [reasoning output](examples/reasoning/main.go) and [tool calls](examples/streaming-tools/main.go).
 
 #### SDK Options
 
-Currently the SDK exposes a simple `Options` structure for configuration:
+Common `Options` fields are listed below. `Client` uses `Options` directly; `SessionManager` uses `SessionManagerOptions.Options` for the same gateway, security verification, and audit settings. `Model` is set at initialization only for `Client`; `SessionManager` takes the model in each `Chat` call.
 
 ```go
-sdk.NewClient(&sdk.Options{
+type Options struct {
     Endpoint string     // Model Studio gateway endpoint (required)
     APIKey   string     // Model Studio API key (required)
-    Model    string     // Model code on Model Studio (required)
+    Model    string     // Model code on Model Studio (required for Client)
 
     PubKeyCacheTTL           time.Duration // Public key cache TTL (default: 12h, -1 to disable)
     GatewayExtraHeaders      http.Header   // Additional Model Studio gateway headers
@@ -143,7 +186,7 @@ sdk.NewClient(&sdk.Options{
     NoPromptInTransparencyReport bool                     // Exclude prompts from local transparency reports
 
     AllowAttestationFallback bool // Allow automatic fallback on attestation failure (default: false)
-})
+}
 ```
 
 **Options Details**:
@@ -154,7 +197,7 @@ sdk.NewClient(&sdk.Options{
 
 - **`GatewayExtraHeaders`**: Headers added to Model Studio gateway requests.
 
-- **`TransparencyLogs`**: Configures trusted transparency log instances. When empty, the SDK uses its built-in Sigstore Rekor configuration.
+- **`TransparencyLogs`**: Configures trusted transparency log instances. When empty, the SDK uses its built-in Rekor configuration.
 
 - **`TransparencyReportDir`**: Specifies the directory where transparency reports which are auditable are stored. When empty, OS-specific defaults are used:
   - macOS: `~/Library/Application Support/dashscope-confidential-maas/transparency-reports/`
@@ -167,6 +210,13 @@ sdk.NewClient(&sdk.Options{
 
 - **`AllowAttestationFallback`**: Disabled by default. When enabled, failures in remote attestation reports, transparency logs, or measurement verification may fall back instead of aborting. Ephemeral-key signature verification and key derivation remain mandatory, but the returned result has a zero `VerifiedAt`.
 
+**SessionManager session settings**:
+
+| Option | Default | Description |
+|---|---|---|
+| `SessionsPerModel` | `8192` | Maximum cached sessions per model, with LRU eviction |
+| `SessionTTL` | `480s` | Idle session TTL |
+
 **Environment variables**:
 
 The following environment variables apply to applications built on the SDK.
@@ -174,15 +224,19 @@ The following environment variables apply to applications built on the SDK.
 - **`CMAAS_GATEWAY_EXTRA_HEADERS`**: Sets headers added to Model Studio gateway requests as comma-separated `name=value` pairs. Its priority is lower than `GatewayExtraHeaders`.
 - **`CMAAS_DEBUG`**: Set to `true` to enable SDK diagnostic logs. The two proxies also log complete plaintext HTTP request and response bodies.
 
+#### Session Affinity
+
+`SessionManager` automatically derives session affinity identifiers from commonly used agents' session identifiers and request characteristics such as content prefixes, helping maintain affinity between related requests where possible.
+
+To specify session affinity explicitly, set `X-DashScope-CMaaS-Proxy-Affinity`: pass it through the `headers` argument to `Chat` when using the SDK directly, or as an HTTP request header when using a proxy.
+
 ### Compatible HTTP Proxies
 
-For integrations that already speak OpenAI or Anthropic protocols, the repository ships two local HTTP proxies built on top of the SDK. Each worker owns an independent CMaaS client, and requests within its session are routed to the same backend node whenever possible.
+For integrations that already speak OpenAI or Anthropic protocols, the repository ships two local HTTP proxies built on the SDK. Starting with v0.3.2, both proxies are built on the `SessionManager` API in place of the previous `Client` API.
 
 > **Note**: Both proxies handle plaintext API requests and must run within the user's trusted environment.
 
-Both proxies listen on `127.0.0.1:8080` by default and default to 32 workers. To run both proxies on the same host, set a different `--listen` port for one of them. To accept connections from other hosts, explicitly set `--listen` to a non-loopback address (for example, `0.0.0.0:8080`) and enforce appropriate network access controls; do not expose an unprotected proxy directly to an untrusted network.
-
-The `X-DashScope-CMaaS-Proxy-Affinity` request header lets requests with the same identifier select the same proxy worker; requests without it use round-robin selection. The header is used only for affinity routing and is not an authentication or tenant-isolation boundary.
+Both proxies listen on `127.0.0.1:8080` by default. To run both proxies on the same host, set a different `--listen` port for one of them. To accept connections from other hosts, explicitly set `--listen` to a non-loopback address (for example, `0.0.0.0:8080`) and enforce appropriate network access controls; do not expose an unprotected proxy directly to an untrusted network.
 
 #### OpenAI-Compatible Proxy (`cmd/openai-proxy/`)
 
@@ -195,28 +249,32 @@ make openai-proxy
 export DASHSCOPE_API_KEY=your_api_key
 bin/openai-proxy \
   --endpoint https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services \
-  --model    <code> \
-  --listen   127.0.0.1:8080 \
-  --workers  32
+  --listen   127.0.0.1:8080
 ```
 
 Endpoints:
+
 - `POST /v1/chat/completions` — OpenAI Chat Completions (streaming and non-streaming)
-- `GET  /v1/models` — minimal model list
 
 Flags:
 
 | Flag | Required | Default | Description |
 |------|----------|---------|-------------|
 | `--endpoint`  | Yes | *(none)* | Model Studio gateway endpoint |
-| `--model`     | Yes | *(none)* | Model name passed to the gateway for routing |
-| `--served-model-name` | No | `--model` | Model name exposed to API clients |
+| `--model` | No | *(none)* | Comma-separated model list |
+| `--served-model-name` | No | *(none)* | Model alias; requires a single-model configuration |
 | `--listen`    | No  | `127.0.0.1:8080` | HTTP listen address; explicitly use a non-loopback address for remote access |
-| `--workers`   | No  | `32`     | Number of CMaaS clients (each corresponds to a fixed backend routing path) |
-| `--max-concurrency` | No | `0` | Maximum concurrent HTTP-backend requests (`0` disables the limit) |
+| `--sessions-per-model` | No | `8192` | Maximum cached sessions per model |
+| `--session-ttl` | No | `480s` | Idle session TTL |
+| `--workers` | No | `0` | No longer has any effect |
+| `--max-concurrency` | No | `0` | Maximum concurrent requests (`0` disables the limit) |
 | `--cache-ttl` | No  | `12h`    | Public key cache TTL (`0` disables the cache) |
 | `--transparency-report-dir` | No | OS-specific | Directory for local transparency reports |
 | `--no-prompt-in-transparency-report` | No | `false` | Exclude prompts from local transparency reports |
+
+> **Parameter and endpoint removal notice**: Starting with v0.3.2, the `--model`, `--served-model-name`, and `--workers` flags are deprecated. v0.4.0 will remove these three flags and the `/v1/models` and `/models` endpoints.
+>
+> Starting with v0.3.2, each request selects its inference model through `model`, independently of the `--model` list.
 
 `DASHSCOPE_API_KEY` must be set in the environment.
 
@@ -266,14 +324,12 @@ make anthropic-proxy
 export DASHSCOPE_API_KEY=your_api_key
 bin/anthropic-proxy \
   --endpoint https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services \
-  --model    <code> \
-  --listen   127.0.0.1:8080 \
-  --workers  32
+  --listen   127.0.0.1:8080
 ```
 
 Endpoints:
+
 - `POST /v1/messages` — Anthropic Messages API (streaming and non-streaming)
-- `GET  /v1/models`   — single-model list reflecting the `--model` flag
 
 Flags are generally the same as the OpenAI proxy. `DASHSCOPE_API_KEY` must also be set in the environment.
 
@@ -306,11 +362,13 @@ resp = client.messages.create(
 print(resp.content[0].text)
 ```
 
-Both proxies log a per-request correlation id (`chatcmpl-…` / `msg_…`) alongside the `request_id` or `task_id` to support troubleshooting.
+Both proxies log the locally generated `local_request_id` and, when available, the gateway-returned `request_id` to support troubleshooting.
 
 **Environment variables**:
 
 - **`CMAAS_ALLOW_ATTESTATION_FALLBACK`**: Set to `true` to enable attestation fallback. It is disabled by default, and either proxy emits a security warning when it is enabled.
+
+### Attestation and Auditing
 
 #### Attestation Result
 
@@ -320,6 +378,7 @@ Each inference will bind an `AttestationResult` that provides transparency into 
 - **`Bundle`**: Contains the full attestation bundle including TEE type, server public key, TEE evidence, and transparency data
 
 Call `result.TEEDetailsJSON()` to extract TEE-specific key fields as JSON. For Intel TDX environments (currently supported), this includes:
+
 - **MRTD**: Initial TD measurement (VM configuration and initial code)
 - **RTMR[0-3]**: Runtime measurement registers for firmware, kernel, and application layers
 - **TD Attributes**: Trust domain configuration attributes
@@ -349,6 +408,7 @@ If any step fails, key negotiation is aborted; only explicitly enabling `AllowAt
 **Transparency Reports**
 
 After each completed inference call, the SDK appends a record to a daily, process-specific `reports-YYYY-MM-DD-PID.jsonl` file. Identical attestation materials are stored separately under `attestation-materials/` and referenced by content hash. Records include:
+
 - The request prompt
 - Request status and error information
 - Whether attestation fallback was used and the corresponding verification failure reason

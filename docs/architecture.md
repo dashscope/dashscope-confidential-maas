@@ -26,7 +26,7 @@ The CMaaS Client initiates a key negotiation session with the CMaaS Proxy. The C
 
 **End-to-End Encrypted Inference**
 
-The CMaaS Client encrypts inference requests using the Session Key and sends them through the Model Studio Gateway to the confidential inference node. Within the TEE, the CMaaS Proxy first decrypts the request, forwards it to the LLM Backend for processing, encrypts the inference result, and returns it to the client. All plaintext data (user prompts and model responses) exists only within the secure boundaries of the client's local environment and TEE memory. Plaintext never leaves these boundaries or appears on the network path, host system, or cloud infrastructure outside the TEE. When the session ends, the Session Key is destroyed from memory, providing forward secrecy.
+The CMaaS Client encrypts inference requests using the Session Key and sends them through the Model Studio Gateway to the confidential inference node. Within the TEE, the CMaaS Proxy first decrypts the request, forwards it to the LLM Backend for processing, encrypts the inference result, and returns it to the client. All plaintext data (user prompts and model responses) exists only within the secure boundaries of the client's local environment and TEE memory. Plaintext never leaves these boundaries or appears on the network path, host system, or cloud infrastructure outside the TEE. Session keys are cleaned up and released according to their lifecycle.
 
 ## B. Attested Node
 

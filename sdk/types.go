@@ -15,9 +15,9 @@
 package sdk
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"net/http"
 	"time"
 
@@ -67,8 +67,11 @@ type Message struct {
 	// ContentParts carries OpenAI-compatible multimodal content. When set, it
 	// serializes as the JSON `content` field instead of Content.
 	ContentParts []ContentPart `json:"-"`
-	ToolCalls    []ToolCall    `json:"tool_calls,omitempty"`
-	ToolCallID   string        `json:"tool_call_id,omitempty"`
+	// ReasoningContent is optional assistant history. It is encrypted in transit
+	// and is consumed by runtimes that support request-side reasoning history.
+	ReasoningContent string     `json:"reasoning_content,omitempty"`
+	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string     `json:"tool_call_id,omitempty"`
 }
 
 // ContentPart represents one OpenAI-compatible multimodal message content part.
@@ -76,6 +79,26 @@ type ContentPart struct {
 	Type     string    `json:"type"`
 	Text     string    `json:"text,omitempty"`
 	ImageURL *ImageURL `json:"image_url,omitempty"`
+}
+
+// MarshalJSON preserves the required text field even when a text part is empty.
+func (p ContentPart) MarshalJSON() ([]byte, error) {
+	type wireContentPart struct {
+		Type     string    `json:"type"`
+		Text     *string   `json:"text,omitempty"`
+		ImageURL *ImageURL `json:"image_url,omitempty"`
+	}
+
+	var text *string
+	if p.Type == "text" || p.Text != "" {
+		text = &p.Text
+	}
+
+	return json.Marshal(wireContentPart{
+		Type:     p.Type,
+		Text:     text,
+		ImageURL: p.ImageURL,
+	})
 }
 
 // ImageURL represents OpenAI-compatible image_url payload.
@@ -86,50 +109,53 @@ type ImageURL struct {
 
 func (m Message) MarshalJSON() ([]byte, error) {
 	type wireMessage struct {
-		Role       string      `json:"role"`
-		Content    interface{} `json:"content"`
-		ToolCalls  []ToolCall  `json:"tool_calls,omitempty"`
-		ToolCallID string      `json:"tool_call_id,omitempty"`
+		Role             string      `json:"role"`
+		Content          interface{} `json:"content"`
+		ReasoningContent string      `json:"reasoning_content,omitempty"`
+		ToolCalls        []ToolCall  `json:"tool_calls,omitempty"`
+		ToolCallID       string      `json:"tool_call_id,omitempty"`
 	}
 	var content interface{} = m.Content
 	if len(m.ContentParts) > 0 {
 		content = m.ContentParts
 	}
 	return json.Marshal(wireMessage{
-		Role:       m.Role,
-		Content:    content,
-		ToolCalls:  m.ToolCalls,
-		ToolCallID: m.ToolCallID,
+		Role:             m.Role,
+		Content:          content,
+		ReasoningContent: m.ReasoningContent,
+		ToolCalls:        m.ToolCalls,
+		ToolCallID:       m.ToolCallID,
 	})
 }
 
 func (m *Message) UnmarshalJSON(data []byte) error {
 	type wireMessage struct {
-		Role       string          `json:"role"`
-		Content    json.RawMessage `json:"content"`
-		ToolCalls  []ToolCall      `json:"tool_calls,omitempty"`
-		ToolCallID string          `json:"tool_call_id,omitempty"`
+		Role             string          `json:"role"`
+		Content          json.RawMessage `json:"content"`
+		ReasoningContent string          `json:"reasoning_content,omitempty"`
+		ToolCalls        []ToolCall      `json:"tool_calls,omitempty"`
+		ToolCallID       string          `json:"tool_call_id,omitempty"`
 	}
 	var wire wireMessage
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
 	m.Role = wire.Role
+	if len(wire.Content) > 0 && string(wire.Content) != "null" {
+		var text string
+		if err := json.Unmarshal(wire.Content, &text); err == nil {
+			m.Content = text
+		} else {
+			var parts []ContentPart
+			if err := json.Unmarshal(wire.Content, &parts); err != nil {
+				return fmt.Errorf("content must be string or array of content parts")
+			}
+			m.ContentParts = parts
+		}
+	}
+	m.ReasoningContent = wire.ReasoningContent
 	m.ToolCalls = wire.ToolCalls
 	m.ToolCallID = wire.ToolCallID
-	if len(wire.Content) == 0 || string(wire.Content) == "null" {
-		return nil
-	}
-	var text string
-	if err := json.Unmarshal(wire.Content, &text); err == nil {
-		m.Content = text
-		return nil
-	}
-	var parts []ContentPart
-	if err := json.Unmarshal(wire.Content, &parts); err != nil {
-		return fmt.Errorf("content must be string or array of content parts")
-	}
-	m.ContentParts = parts
 	return nil
 }
 
@@ -330,6 +356,7 @@ type ChatCompletion struct {
 	Usage             TokenUsage         // Token usage statistics
 	Error             error              // Final streaming error; read after Chunks closes
 	RequestID         string             // DashScope HTTP gateway request_id; empty for WebSocket
+	InitialRequestID  string             // Initial HTTP stream request_id; immutable after Chat returns
 	TaskID            string             // DashScope WebSocket task_id; empty for HTTP
 	Attestation       *AttestationResult // Attestation result for this chat
 

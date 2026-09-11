@@ -16,8 +16,8 @@ package sdk
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"net/http"
 	"strings"
 
@@ -90,7 +90,7 @@ func buildParameters(req *ChatCompletionRequest, sessionKey []byte) (map[string]
 }
 
 // encryptOutboundMessages copies the request messages and encrypts the
-// session-key-protected fields: Message.Content plus every
+// session-key-protected fields: Message.Content, Message.ReasoningContent and every
 // Message.ToolCalls[].Function.{Name,Arguments}. Role, ToolCallID,
 // ToolCall.Index, ToolCall.ID and ToolCall.Type remain plaintext refs.
 func encryptOutboundMessages(ctx context.Context, in []Message, sessionKey []byte) ([]Message, error) {
@@ -112,6 +112,16 @@ func encryptOutboundMessages(ctx context.Context, in []Message, sessionKey []byt
 				return nil, fmt.Errorf("failed to encrypt message %d content: %w", i, err)
 			}
 			out[i].Content = encrypted
+		}
+		if msg.ReasoningContent != "" {
+			if msg.Role != "assistant" {
+				return nil, &ValidationError{Message: fmt.Sprintf("messages[%d].reasoning_content is only supported for assistant messages", i)}
+			}
+			encrypted, err := encryptContent(msg.ReasoningContent, sessionKey)
+			if err != nil {
+				return nil, fmt.Errorf("failed to encrypt message %d reasoning_content: %w", i, err)
+			}
+			out[i].ReasoningContent = encrypted
 		}
 		if len(msg.ToolCalls) > 0 {
 			out[i].ToolCalls = make([]ToolCall, len(msg.ToolCalls))

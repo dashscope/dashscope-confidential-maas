@@ -15,8 +15,8 @@
 package sdk
 
 import (
-	"encoding/json"
 	"errors"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -31,6 +31,31 @@ func TestMessageMarshalPreservesEmptyContent(t *testing.T) {
 	content, ok := wire["content"]
 	require.True(t, ok)
 	assert.Equal(t, "", content)
+}
+
+// TestMessageMarshalPreservesEmptyTextContentPart verifies an empty text part retains its required text field.
+func TestMessageMarshalPreservesEmptyTextContentPart(t *testing.T) {
+	raw, err := json.Marshal(Message{
+		Role:         "user",
+		ContentParts: []ContentPart{{Type: "text", Text: ""}},
+	})
+	require.NoError(t, err)
+
+	assert.JSONEq(t, `{"role":"user","content":[{"type":"text","text":""}]}`, string(raw))
+}
+
+// TestMessageMarshalOmitsTextFromImageContentPart verifies image parts do not gain an unrelated empty text field.
+func TestMessageMarshalOmitsTextFromImageContentPart(t *testing.T) {
+	raw, err := json.Marshal(Message{
+		Role: "user",
+		ContentParts: []ContentPart{{
+			Type:     "image_url",
+			ImageURL: &ImageURL{URL: "data:image/png;base64,aGVsbG8="},
+		}},
+	})
+	require.NoError(t, err)
+
+	assert.JSONEq(t, `{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8="}}]}`, string(raw))
 }
 
 func TestFunctionSchemaMarshalPreservesEmptyParameters(t *testing.T) {

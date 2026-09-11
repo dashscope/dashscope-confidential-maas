@@ -19,7 +19,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"testing"
 	"time"
 

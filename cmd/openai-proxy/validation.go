@@ -16,8 +16,8 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"strings"
 )
 
@@ -66,45 +66,69 @@ var forwardedChatFields = map[string]struct{}{
 }
 
 func validateChatRequestFields(body []byte) ([]byte, error) {
-	normalized, err := normalizeChatRequestFields(body)
+	normalized, trimmedAny, err := normalizeChatRequestFields(body)
 	if err != nil {
 		return nil, err
 	}
+	stripped := false
 	for field := range normalized {
 		if _, forwarded := forwardedChatFields[field]; !forwarded {
 			delete(normalized, field)
+			stripped = true
 		}
+	}
+	// Fast path: when no unknown field was stripped and every original key
+	// was already trimmed, the body is already the whitelisted payload —
+	// return it as-is to avoid a full-body re-marshal allocation (the body is
+	// dominated by message content on long prompts).
+	if !stripped && !trimmedAny {
+		return body, nil
 	}
 	return json.Marshal(normalized)
 }
 
-func normalizeChatRequestFields(body []byte) (map[string]json.RawMessage, error) {
+func normalizeChatRequestFields(body []byte) (map[string]json.RawMessage, bool, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(body, &fields); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	normalized := make(map[string]json.RawMessage, len(fields))
+	trimmedAny := false
 	for field, raw := range fields {
 		trimmed := strings.TrimSpace(field)
 		if trimmed == "" {
-			return nil, fmt.Errorf("request field name must not be empty")
+			return nil, false, fmt.Errorf("request field name must not be empty")
+		}
+		if trimmed != field {
+			trimmedAny = true
 		}
 		if _, exists := normalized[trimmed]; exists {
-			return nil, fmt.Errorf("duplicate request field after trimming whitespace: %q", trimmed)
+			return nil, false, fmt.Errorf("duplicate request field after trimming whitespace: %q", trimmed)
 		}
 		normalized[trimmed] = raw
 	}
-	return normalized, nil
+	return normalized, trimmedAny, nil
 }
 
-func validateInboundToolCalls(body []byte) error {
+// parseInboundMessages extracts the messages array as raw maps. It returns
+// (nil, false) when the body is not well-formed JSON; callers then defer to
+// the main parser for a precise error, matching the previous "let the main
+// parser surface the error instead" behavior of the per-field validators.
+// Sharing this single parse between validateInboundToolCalls and
+// validateInboundMessageContent avoids a second full-body Unmarshal per
+// request (the body is dominated by the message content on long prompts).
+func parseInboundMessages(body []byte) ([]map[string]json.RawMessage, bool) {
 	var raw struct {
 		Messages []map[string]json.RawMessage `json:"messages"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil // let the main parser surface the error instead
+		return nil, false
 	}
-	for i, msg := range raw.Messages {
+	return raw.Messages, true
+}
+
+func validateInboundToolCalls(messages []map[string]json.RawMessage) error {
+	for i, msg := range messages {
 		tcRaw, ok := msg["tool_calls"]
 		if !ok || len(tcRaw) == 0 || string(tcRaw) == "null" {
 			continue
@@ -138,27 +162,23 @@ func validateInboundToolCalls(body []byte) error {
 	return nil
 }
 
-func validateInboundMessageContent(body []byte) error {
-	var raw struct {
-		Messages []map[string]json.RawMessage `json:"messages"`
-	}
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil // let the main parser surface the error instead
-	}
-	for i, msg := range raw.Messages {
+func validateInboundMessageContent(messages []map[string]json.RawMessage) error {
+	for i, msg := range messages {
 		contentRaw, ok := msg["content"]
 		if !ok || len(contentRaw) == 0 || string(contentRaw) == "null" {
 			continue
 		}
-		var contentStr string
-		if err := json.Unmarshal(contentRaw, &contentStr); err == nil {
+		// The body was already parsed as valid JSON above, so a value that
+		// starts with a quote is a well-formed string: no need to decode it
+		// (decoding a multi-MiB string here is the hot path on long prompts).
+		if contentRaw[0] == '"' {
 			continue
 		}
 		var contentParts []openAIContentPart
 		if err := json.Unmarshal(contentRaw, &contentParts); err == nil {
 			continue
 		}
-		if len(contentRaw) > 0 && contentRaw[0] == '[' {
+		if contentRaw[0] == '[' {
 			return fmt.Errorf("if content is list. item must be dict (messages.%d.content)", i)
 		}
 		return fmt.Errorf("messages.%d.content input should be a valid string or list", i)

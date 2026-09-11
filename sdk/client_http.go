@@ -20,9 +20,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"io"
 	"mime"
 	"net/http"
@@ -40,6 +40,7 @@ const (
 	httpSessionRecoveryRetries       = 2
 	httpKeyNegotiationRequestTimeout = 30 * time.Second
 	sessionKeyUnavailableCode        = "SessionKeyUnavailable"
+	unprocessableEntityCode          = "UnprocessableEntity"
 )
 
 func shortSessionID(sessionID string) string {
@@ -453,12 +454,14 @@ func (t *httpTransport) performInferenceStream(ctx context.Context, session *htt
 
 	chunks := make(chan ChatCompletionChunk, 10)
 	streamDone := make(chan struct{})
+	requestID := dashScopeHTTPGatewayRequestID("", httpResp.Header)
 	completion := &ChatCompletion{
-		Chunks:         chunks,
-		RequestID:      dashScopeHTTPGatewayRequestID("", httpResp.Header),
-		Attestation:    currentSession.attestation,
-		streamDone:     streamDone,
-		reportMessages: inferReqSource.Messages,
+		Chunks:           chunks,
+		RequestID:        requestID,
+		InitialRequestID: requestID,
+		Attestation:      currentSession.attestation,
+		streamDone:       streamDone,
+		reportMessages:   inferReqSource.Messages,
 	}
 
 	t.activeStreams.Add(1)
@@ -519,6 +522,13 @@ func (t *httpTransport) performInferenceStream(ctx context.Context, session *htt
 }
 
 func (t *httpTransport) readStreamResponse(ctx context.Context, httpResp *http.Response, session *httpSession, completion *ChatCompletion, chunks chan<- ChatCompletionChunk, delivered *bool) (bool, error) {
+	return readHTTPStreamResponse(ctx, httpResp, session.sessionID, session.sessionKey, session.sessionKeyID, completion, chunks, delivered)
+}
+
+// readHTTPStreamResponse reads one SSE response body. It returns retry=true
+// when the failure happened before any chunk was delivered and is a
+// recoverable session error, so callers may re-negotiate and replay.
+func readHTTPStreamResponse(ctx context.Context, httpResp *http.Response, sessionID string, sessionKey []byte, sessionKeyID string, completion *ChatCompletion, chunks chan<- ChatCompletionChunk, delivered *bool) (bool, error) {
 	defer httpResp.Body.Close()
 
 	scanner := bufio.NewScanner(httpResp.Body)
@@ -557,12 +567,12 @@ func (t *httpTransport) readStreamResponse(ctx context.Context, httpResp *http.R
 		}
 		if eventType == "error" || eventStatusCode >= http.StatusBadRequest {
 			err := dashScopeGatewayHTTPError(eventStatusCode, []byte(data), httpResp.Header)
-			err = decryptHTTPGatewayError(err, session.sessionKey)
+			err = decryptHTTPGatewayError(err, sessionKey)
 			errorRequestID := RequestIDFromError(err)
 			if errorRequestID != "" && !*delivered {
 				completion.RequestID = errorRequestID
 			}
-			debugf("http inference stream error event session_id_hash=%q session_key_id_hash=%q stream_request_id=%q error_request_id=%q status=%d delivered=%t error=%v", shortSessionID(session.sessionID), shortSessionID(session.sessionKeyID), completion.RequestID, errorRequestID, eventStatusCode, *delivered, err)
+			debugf("http inference stream error event session_id_hash=%q session_key_id_hash=%q stream_request_id=%q error_request_id=%q status=%d delivered=%t error=%v", shortSessionID(sessionID), shortSessionID(sessionKeyID), completion.RequestID, errorRequestID, eventStatusCode, *delivered, err)
 			return !*delivered && isRecoverableHTTPSessionError(err), err
 		}
 		resp, requestID, err := dashScopeMessageFromHTTPStreamData([]byte(data))
@@ -572,11 +582,11 @@ func (t *httpTransport) readStreamResponse(ctx context.Context, httpResp *http.R
 		// Keep the ID of the attempt that produced the first chunk.
 		if requestID != "" && !*delivered {
 			if requestID != completion.RequestID {
-				debugf("http inference stream request id updated session_id_hash=%q session_key_id_hash=%q previous_request_id=%q request_id=%q", shortSessionID(session.sessionID), shortSessionID(session.sessionKeyID), completion.RequestID, requestID)
+				debugf("http inference stream request id updated session_id_hash=%q session_key_id_hash=%q previous_request_id=%q request_id=%q", shortSessionID(sessionID), shortSessionID(sessionKeyID), completion.RequestID, requestID)
 			}
 			completion.RequestID = requestID
 		}
-		done, messageDelivered, err := handleStreamMessage(ctx, resp, session.sessionKey, completion, chunks)
+		done, messageDelivered, err := handleStreamMessage(ctx, resp, sessionKey, completion, chunks)
 		if messageDelivered {
 			*delivered = true
 		}
@@ -588,7 +598,7 @@ func (t *httpTransport) readStreamResponse(ctx context.Context, httpResp *http.R
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		debugf("http inference stream scanner stopped session_id_hash=%q session_key_id_hash=%q request_id=%q context_error=%v error=%v", shortSessionID(session.sessionID), shortSessionID(session.sessionKeyID), completion.RequestID, ctx.Err(), err)
+		debugf("http inference stream scanner stopped session_id_hash=%q session_key_id_hash=%q request_id=%q context_error=%v error=%v", shortSessionID(sessionID), shortSessionID(sessionKeyID), completion.RequestID, ctx.Err(), err)
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
@@ -597,7 +607,7 @@ func (t *httpTransport) readStreamResponse(ctx context.Context, httpResp *http.R
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
-	debugf("http inference stream ended unexpectedly session_id_hash=%q session_key_id_hash=%q request_id=%q context_error=%v", shortSessionID(session.sessionID), shortSessionID(session.sessionKeyID), completion.RequestID, ctx.Err())
+	debugf("http inference stream ended unexpectedly session_id_hash=%q session_key_id_hash=%q request_id=%q context_error=%v", shortSessionID(sessionID), shortSessionID(sessionKeyID), completion.RequestID, ctx.Err())
 	return false, fmt.Errorf("HTTP stream ended before completion: %w", io.ErrUnexpectedEOF)
 }
 
@@ -606,7 +616,7 @@ func isRecoverableHTTPSessionError(err error) bool {
 	if !errors.As(err, &apiErr) {
 		return false
 	}
-	return apiErr.Code == sessionKeyUnavailableCode
+	return apiErr.Code == sessionKeyUnavailableCode || apiErr.Code == unprocessableEntityCode
 }
 
 func isHTTPEndpoint(endpoint string) bool {

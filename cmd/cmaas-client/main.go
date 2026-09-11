@@ -17,9 +17,9 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"os"
 	"time"
 
