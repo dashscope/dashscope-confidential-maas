@@ -66,6 +66,7 @@ func main() {
 	})
 	servedModelName := flag.String("served-model-name", "", "Deprecated: removed in v0.4.0. Legacy alias for exactly one --model; other request model IDs pass through unchanged.")
 	listen := flag.String("listen", "127.0.0.1:8080", "HTTP listen address (use a non-loopback address explicitly for remote access)")
+	apiKeyPassthrough := flag.Bool("api-key-passthrough", false, "Require each inference request's Authorization Bearer API key for gateway authentication; ignore DASHSCOPE_API_KEY")
 	sessionsPerModel := flag.Int("sessions-per-model", 8192, "Maximum cached sessions per model (LRU eviction)")
 	sessionTTL := flag.Duration("session-ttl", 480*time.Second, "Idle session TTL (should be lower than the server-side session-key idle TTL)")
 	flag.Int("workers", 0, "Deprecated: ignored; removed in v0.4.0. Session management is automatic.")
@@ -101,8 +102,11 @@ func main() {
 	})
 
 	apiKey := os.Getenv("DASHSCOPE_API_KEY")
-	if apiKey == "" {
-		log.Fatal("DASHSCOPE_API_KEY environment variable is required")
+	if apiKey == "" && !*apiKeyPassthrough {
+		log.Fatal("missing API key: set DASHSCOPE_API_KEY or enable --api-key-passthrough")
+	}
+	if apiKey != "" && *apiKeyPassthrough {
+		log.Print("[WARN] --api-key-passthrough ignores DASHSCOPE_API_KEY; no fixed-key fallback")
 	}
 	if debugEnabled {
 		log.Printf("[SECURITY][WARN] %s is enabled; plaintext requests and responses may be written to logs", debugEnv)
@@ -126,8 +130,9 @@ func main() {
 			NoPromptInTransparencyReport: *noPromptInTransparencyReport,
 			AllowAttestationFallback:     allowAttestationFallback,
 		},
-		SessionsPerModel: *sessionsPerModel,
-		SessionTTL:       *sessionTTL,
+		APIKeyPassthrough: *apiKeyPassthrough,
+		SessionsPerModel:  *sessionsPerModel,
+		SessionTTL:        *sessionTTL,
 	})
 	if err != nil {
 		log.Fatalf("Failed to create session manager: %v", err)
@@ -155,6 +160,7 @@ func main() {
 	log.Printf("CMaaS backend endpoint=%s", *endpoint)
 	log.Printf("  POST /v1/chat/completions")
 	log.Printf("  POST /v1/completions")
+	log.Printf("  POST /v1/responses        (OpenAI Responses API)")
 	log.Printf("  GET  /v1/models (deprecated; removed in v0.4.0; static configured list only)")
 
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {

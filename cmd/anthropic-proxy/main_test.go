@@ -238,6 +238,32 @@ func TestAnthropicStreamMapsPromptCacheUsage(t *testing.T) {
 	assert.Contains(t, body, `"cache_creation_input_tokens":0`)
 }
 
+// TestAnthropicImageUsage keeps image tokens in input usage while splitting out cache reads.
+func TestAnthropicImageUsage(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("Stream=%t", stream), func(t *testing.T) {
+			completion := &sdk.ChatCompletion{Usage: sdk.TokenUsage{
+				PromptTokens: 600, CompletionTokens: 2, TotalTokens: 602,
+				PromptTokensDetails: map[string]interface{}{"cached_tokens": 32, "image_tokens": 500, "text_tokens": 100},
+				InputTokensDetails:  map[string]interface{}{"image_tokens": 500, "text_tokens": 100},
+			}}
+			rr := httptest.NewRecorder()
+			if stream {
+				chunks := make(chan sdk.ChatCompletionChunk)
+				close(chunks)
+				completion.Chunks = chunks
+				(&handler{}).writeStream(rr, completion, "msg_image", "request-image", "served-model", false)
+			} else {
+				(&handler{}).writeResponse(rr, completion, "msg_image", "request-image", "served-model", false)
+			}
+			assert.Contains(t, rr.Body.String(), `"input_tokens":568`)
+			assert.Contains(t, rr.Body.String(), `"output_tokens":2`)
+			assert.Contains(t, rr.Body.String(), `"cache_read_input_tokens":32`)
+			assert.NotContains(t, rr.Body.String(), `"image_tokens"`)
+		})
+	}
+}
+
 func TestAnthropicCacheReadInputTokens(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -563,6 +589,144 @@ func TestTranslateAnthropicToolsNormalizesEmptyInputSchema(t *testing.T) {
 	assert.Equal(t, map[string]interface{}{}, tools[0].Function.Parameters["properties"])
 }
 
+// TestRequestsPassThroughAPIKey verifies credential adaptation, rejection and fixed-key compatibility on both paths.
+func TestRequestsPassThroughAPIKey(t *testing.T) {
+	t.Setenv("CMAAS_GATEWAY_EXTRA_HEADERS", "")
+	for _, passthrough := range []bool{false, true} {
+		t.Run(fmt.Sprintf("passthrough=%t", passthrough), func(t *testing.T) {
+			calls := make(chan struct{}, 128)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls <- struct{}{}
+				wantKey := "fixed-key"
+				if passthrough {
+					wantKey = "request-key"
+				}
+				assert.Equal(t, "Bearer "+wantKey, r.Header.Get("Authorization"))
+				assert.Empty(t, r.Header.Get("X-Api-Key"))
+				assert.Empty(t, r.Header.Get("X-Untrusted"))
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = fmt.Fprint(w, `{"code":"AccessDenied","message":"model permission denied","request_id":"gateway-auth-id"}`)
+			}))
+			defer server.Close()
+			mgr, err := sdk.NewSessionManager(&sdk.SessionManagerOptions{
+				Options: sdk.Options{
+					Endpoint: server.URL + "/api/v1/services", APIKey: "fixed-key",
+					DisableTransparencyReport: true,
+				},
+				APIKeyPassthrough: passthrough,
+			})
+			require.NoError(t, err)
+			defer mgr.Close()
+			h := &handler{manager: mgr, apiKeyPassthrough: passthrough}
+			wantCalls := 0
+			for _, path := range []string{"/v1/messages", "/messages"} {
+				for _, stream := range []bool{false, true} {
+					for _, tc := range []struct {
+						name    string
+						headers http.Header
+						valid   bool
+					}{
+						{name: "missing"},
+						{name: "native key", headers: http.Header{"X-Api-Key": {"request-key"}}, valid: true},
+						{name: "lowercase native key", headers: http.Header{"x-api-key": {"request-key"}}, valid: true},
+						{name: "bearer", headers: http.Header{"Authorization": {"Bearer request-key"}}, valid: true},
+						{name: "empty key", headers: http.Header{"X-Api-Key": {""}}},
+						{name: "leading whitespace", headers: http.Header{"X-Api-Key": {" request-key"}}},
+						{name: "unsafe header", headers: http.Header{"X-Api-Key": {"request-key\r\nInjected: secret"}}},
+						{name: "duplicate key", headers: http.Header{"X-Api-Key": {"request-key", "request-key"}}},
+						{name: "case colliding key", headers: http.Header{"X-Api-Key": {"request-key"}, "x-api-key": {"secret"}}},
+						{name: "both credentials", headers: http.Header{"X-Api-Key": {"request-key"}, "Authorization": {"Bearer secret"}}},
+						{name: "same credentials", headers: http.Header{"X-Api-Key": {"request-key"}, "authorization": {"Bearer request-key"}}},
+						{name: "empty authorization with key", headers: http.Header{"X-Api-Key": {"request-key"}, "Authorization": {""}}},
+						{name: "invalid authorization", headers: http.Header{"Authorization": {"Basic secret"}}},
+						{name: "duplicate authorization", headers: http.Header{"Authorization": {"Bearer request-key", "Bearer secret"}}},
+					} {
+						t.Run(fmt.Sprintf("%s/stream=%t/%s", path, stream, tc.name), func(t *testing.T) {
+							req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(fmt.Sprintf(`{"model":"model","max_tokens":16,"messages":[{"role":"user","content":"hello"}],"stream":%t}`, stream)))
+							for name, values := range tc.headers {
+								req.Header[name] = append([]string(nil), values...)
+							}
+							req.Header.Set("X-Untrusted", "not-forwarded")
+							req.Header.Set(cmaasProxyAffinityHeader, "same-affinity")
+							original := req.Header.Clone()
+							rr := httptest.NewRecorder()
+							h.ServeHTTP(rr, req)
+							assert.Equal(t, original, req.Header, "credential adaptation must not mutate request headers")
+							if !passthrough || tc.valid {
+								wantCalls++
+								assert.Equal(t, http.StatusForbidden, rr.Code)
+								assert.Contains(t, rr.Body.String(), `"type":"AccessDenied"`)
+								assert.Contains(t, rr.Body.String(), `"request_id":"gateway-auth-id"`)
+							} else {
+								assert.Equal(t, http.StatusUnauthorized, rr.Code)
+								assert.Contains(t, rr.Body.String(), `"type":"invalid_api_key"`)
+							}
+							assert.NotContains(t, rr.Body.String(), "secret")
+							assert.NotContains(t, rr.Body.String(), "request-key")
+							assert.NotContains(t, rr.Body.String(), "fixed-key")
+						})
+					}
+				}
+			}
+			assert.Len(t, calls, wantCalls, "invalid credentials must not trigger negotiation in passthrough mode")
+		})
+	}
+}
+
+// TestRequestsPreserveOpaqueAPIKey checks both credential headers reach the gateway without key-format assumptions.
+func TestRequestsPreserveOpaqueAPIKey(t *testing.T) {
+	t.Setenv("CMAAS_GATEWAY_EXTRA_HEADERS", "")
+	const key = "opaque:@,=+/% Key"
+	calls := make(chan string, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls <- r.Header.Get("Authorization")
+		assert.Empty(t, r.Header.Get("X-Api-Key"))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = fmt.Fprint(w, `{"code":"AccessDenied","message":"denied"}`)
+	}))
+	defer server.Close()
+	mgr, err := sdk.NewSessionManager(&sdk.SessionManagerOptions{
+		Options:           sdk.Options{Endpoint: server.URL, DisableTransparencyReport: true},
+		APIKeyPassthrough: true,
+	})
+	require.NoError(t, err)
+	defer mgr.Close()
+	h := &handler{manager: mgr, apiKeyPassthrough: true}
+	for _, header := range []string{"x-api-key", "Authorization"} {
+		for _, stream := range []bool{false, true} {
+			req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(fmt.Sprintf(`{"model":"model","max_tokens":16,"messages":[{"role":"user","content":"hello"}],"stream":%t}`, stream)))
+			value := key
+			if header == "Authorization" {
+				value = "Bearer " + key
+			}
+			req.Header.Set(header, value)
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			assert.Equal(t, http.StatusForbidden, rr.Code, "key validity must be decided by the gateway")
+		}
+	}
+	close(calls)
+	require.Len(t, calls, 4)
+	for authorization := range calls {
+		assert.Equal(t, "Bearer "+key, authorization)
+	}
+}
+
+// TestRequestAPIKeyHeadersPreservesAffinity verifies native key conversion keeps affinity metadata intact.
+func TestRequestAPIKeyHeadersPreservesAffinity(t *testing.T) {
+	headers := http.Header{"X-Api-Key": {"request-key"}}
+	headers.Set(cmaasProxyAffinityHeader, "same-affinity")
+	normalized, err := requestAPIKeyHeaders(headers)
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer request-key", normalized.Get("Authorization"))
+	assert.Equal(t, "same-affinity", normalized.Get(cmaasProxyAffinityHeader))
+	assert.Empty(t, normalized.Get("X-Api-Key"))
+	assert.Equal(t, "request-key", headers.Get("X-Api-Key"))
+	assert.Empty(t, headers.Get("Authorization"))
+}
+
 // TestRequestsForwardModel checks the model sent by each handler, stopping at key negotiation.
 func TestRequestsForwardModel(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -696,4 +860,144 @@ func TestRequestsRejectEmptyModel(t *testing.T) {
 		assert.Equal(t, "InvalidParameter", env.Error.Type)
 		assert.Equal(t, "model must be a non-empty string", env.Error.Message)
 	}
+}
+
+// TestBuildSDKMessagesPreservesImages checks multiple images and text order across history.
+func TestBuildSDKMessagesPreservesImages(t *testing.T) {
+	for _, mediaType := range []string{"image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp", "image/tiff"} {
+		t.Run(mediaType, func(t *testing.T) {
+			// Payload bytes are opaque to protocol conversion; the runtime validates the image format.
+			image := fmt.Sprintf(`{"type":"image","source":{"type":"base64","media_type":%q,"data":"aGVsbG8="},"cache_control":{"type":"ephemeral"}}`, mediaType)
+			input := []anthropicMessage{
+				{Role: "user", Content: json.RawMessage(`[{"type":"text","text":"before"},` + image + `,{"type":"text","text":"between"},` + image + `,{"type":"text","text":"after"}]`)},
+				{Role: "assistant", Content: json.RawMessage(`"description"`)},
+				{Role: "user", Content: json.RawMessage(`"What changed?"`)},
+			}
+			original := append([]byte(nil), input[0].Content...)
+			got, err := buildSDKMessages(json.RawMessage(`"system text"`), input)
+			require.NoError(t, err)
+			require.Len(t, got, 4)
+			assert.Equal(t, "system text", got[0].Content)
+			assert.Empty(t, got[1].Content)
+			assert.Equal(t, []sdk.ContentPart{
+				{Type: "text", Text: "before"},
+				{Type: "image_url", ImageURL: &sdk.ImageURL{URL: "data:" + mediaType + ";base64,aGVsbG8="}},
+				{Type: "text", Text: "between"},
+				{Type: "image_url", ImageURL: &sdk.ImageURL{URL: "data:" + mediaType + ";base64,aGVsbG8="}},
+				{Type: "text", Text: "after"},
+			}, got[1].ContentParts)
+			assert.Equal(t, "description", got[2].Content)
+			assert.Equal(t, "What changed?", got[3].Content)
+			assert.Equal(t, original, []byte(input[0].Content))
+			serialized, err := json.Marshal(got[1])
+			require.NoError(t, err)
+			var wire struct {
+				Content []sdk.ContentPart `json:"content"`
+			}
+			require.NoError(t, json.Unmarshal(serialized, &wire))
+			assert.Equal(t, got[1].ContentParts, wire.Content)
+		})
+	}
+}
+
+// TestBuildSDKMessagesPreservesToolResultImages keeps tool IDs and adjacent message boundaries.
+func TestBuildSDKMessagesPreservesToolResultImages(t *testing.T) {
+	for _, mediaType := range []string{"image/png", "image/bmp", "image/tiff"} {
+		t.Run(mediaType, func(t *testing.T) {
+			image := fmt.Sprintf(`{"type":"image","source":{"type":"base64","media_type":%q,"data":"aGVsbG8="}}`, mediaType)
+			got, err := buildSDKMessages(nil, []anthropicMessage{
+				{Role: "assistant", Content: json.RawMessage(`[{"type":"tool_use","id":"call-a","name":"read_image","input":{"path":"a.png"}},{"type":"tool_use","id":"call-b","name":"read_image","input":{"path":"b.png"}}]`)},
+				{Role: "user", Content: json.RawMessage(`[` + image + `,{"type":"tool_result","tool_use_id":"call-a","content":[{"type":"text","text":"first"},` + image + `,{"type":"text","text":"last"}]},{"type":"tool_result","tool_use_id":"call-b","content":[` + image + `]},{"type":"text","text":"compare"},` + image + `]`)},
+			})
+			require.NoError(t, err)
+			require.Len(t, got, 5)
+			assert.Equal(t, []string{"assistant", "user", "tool", "tool", "user"}, []string{got[0].Role, got[1].Role, got[2].Role, got[3].Role, got[4].Role})
+			require.Len(t, got[0].ToolCalls, 2)
+			assert.Equal(t, "call-a", got[0].ToolCalls[0].ID)
+			assert.Equal(t, "call-b", got[0].ToolCalls[1].ID)
+			assert.Equal(t, "call-a", got[2].ToolCallID)
+			assert.Equal(t, "call-b", got[3].ToolCallID)
+			require.Len(t, got[1].ContentParts, 1)
+			require.Len(t, got[2].ContentParts, 3)
+			assert.Equal(t, "first", got[2].ContentParts[0].Text)
+			assert.Equal(t, "data:"+mediaType+";base64,aGVsbG8=", got[2].ContentParts[1].ImageURL.URL)
+			assert.Equal(t, "last", got[2].ContentParts[2].Text)
+			require.Len(t, got[3].ContentParts, 1)
+			require.Len(t, got[4].ContentParts, 2)
+			assert.Equal(t, "compare", got[4].ContentParts[0].Text)
+		})
+	}
+}
+
+// TestBuildSDKMessagesKeepsTextOnlyContent preserves existing text and empty tool results.
+func TestBuildSDKMessagesKeepsTextOnlyContent(t *testing.T) {
+	for _, content := range []string{`"ab"`, `[{"type":"text","text":"a"},{"type":"text","text":"b"}]`, `[]`, `null`} {
+		t.Run(content, func(t *testing.T) {
+			got, err := buildSDKMessages(nil, []anthropicMessage{{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"call-a","content":` + content + `}]`)}})
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			assert.Nil(t, got[0].ContentParts)
+			assert.Equal(t, "call-a", got[0].ToolCallID)
+			if content == `[]` || content == `null` {
+				assert.Empty(t, got[0].Content)
+			} else {
+				assert.Equal(t, "ab", got[0].Content)
+			}
+		})
+	}
+	got, err := buildSDKMessages(nil, []anthropicMessage{{Role: "user", Content: json.RawMessage(`[{"type":"text","text":"a"},{"type":"document","source":{"type":"content","content":[{"type":"text","text":"b"},{"type":"text","text":"c"}]}}]`)}})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "abc", got[0].Content)
+	assert.Nil(t, got[0].ContentParts)
+}
+
+// TestMessagesRejectsInvalidImagesBeforeSDK checks both response modes without a manager or network.
+func TestMessagesRejectsInvalidImagesBeforeSDK(t *testing.T) {
+	for _, source := range []string{
+		`null`, `[]`, `"bad"`, `{}`, `{"type":7}`, `{"type":"base64","media_type":7,"data":"YQ=="}`,
+		`{"type":"url","url":"https://example.com/private-image"}`,
+		`{"type":"file","file_id":"private-file"}`,
+		`{"type":"base64","media_type":"image/*","data":"YQ=="}`,
+		`{"type":"base64","media_type":"","data":"YQ=="}`,
+		`{"type":"base64","media_type":"not-a-mime","data":"YQ=="}`,
+		`{"type":"base64","media_type":"text/plain","data":"YQ=="}`,
+		`{"type":"base64","media_type":"image/png","data":""}`,
+		`{"type":"base64","media_type":"image/png","data":null}`,
+		`{"type":"base64","media_type":"image/png","data":123}`,
+		`{"type":"base64","media_type":"image/png","data":"secret-invalid-data"}`,
+		`{"type":"base64","media_type":"image/png","data":"YR=="}`,
+		`{"type":"base64","media_type":"image/png","data":"data:image/png;base64,YQ=="}`,
+	} {
+		for _, stream := range []bool{false, true} {
+			for _, nested := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/stream=%t/tool=%t", source, stream, nested), func(t *testing.T) {
+					block := `{"type":"image","source":` + source + `}`
+					if nested {
+						block = `{"type":"tool_result","tool_use_id":"call-a","content":[` + block + `]}`
+					}
+					body := fmt.Sprintf(`{"model":"test","max_tokens":16,"stream":%t,"messages":[{"role":"user","content":[%s]}]}`, stream, block)
+					rr := httptest.NewRecorder()
+					(&handler{}).ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+					require.Equal(t, http.StatusBadRequest, rr.Code, rr.Body.String())
+					assert.Contains(t, rr.Header().Get("Content-Type"), "application/json")
+					assert.Contains(t, rr.Body.String(), "InvalidParameter")
+					assert.Contains(t, rr.Body.String(), "source")
+					assert.NotContains(t, rr.Body.String(), "secret-invalid-data")
+					assert.NotContains(t, rr.Body.String(), "private-image")
+				})
+			}
+		}
+	}
+}
+
+// TestBuildSDKMessagesRejectsImagesInTextOnlyFields preserves system and document boundaries.
+func TestBuildSDKMessagesRejectsImagesInTextOnlyFields(t *testing.T) {
+	image := `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YQ=="}}`
+	_, err := buildSDKMessages(json.RawMessage(`[`+image+`]`), nil)
+	require.ErrorContains(t, err, "only text blocks")
+	_, err = buildSDKMessages(nil, []anthropicMessage{{Role: "system", Content: json.RawMessage(`[` + image + `]`)}})
+	require.ErrorContains(t, err, "only text blocks")
+	_, err = buildSDKMessages(nil, []anthropicMessage{{Role: "user", Content: json.RawMessage(`[{"type":"document","source":{"type":"content","content":[` + image + `]}}]`)}})
+	require.ErrorContains(t, err, "supports only text blocks")
 }

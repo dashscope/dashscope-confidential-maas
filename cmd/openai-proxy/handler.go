@@ -103,6 +103,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.chatCompletions(w, r)
 	case "/v1/completions", "/completions":
 		h.completions(w, r)
+	case "/v1/responses", "/responses":
+		h.responses(w, r)
 	case "/v1/models", "/models":
 		h.listModels(w, r)
 	default:
@@ -257,6 +259,17 @@ func (h *handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	msgs := convertOpenAIMessagesToSDK(normalizedMessages)
+	// Preserve the Chat endpoint's empty user turn for histories without a user.
+	hasUserMessage := false
+	for _, msg := range msgs {
+		if msg.Role == "user" {
+			hasUserMessage = true
+			break
+		}
+	}
+	if len(msgs) > 0 && !hasUserMessage {
+		msgs = append(msgs, sdk.Message{Role: "user", Content: ""})
+	}
 
 	requestID := uuid.New().String()
 	respID := "chatcmpl-" + requestID
@@ -321,17 +334,11 @@ func (h *handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 }
 
 // convertOpenAIMessagesToSDK maps OpenAI chat messages to the SDK wire shape.
-// OpenAI-compatible providers accept requests without a user message; the
-// backend expects one, so append an empty user turn in that case.
 func convertOpenAIMessagesToSDK(messages []openAIMessage) []sdk.Message {
 	// Drop the optional index from inbound history tool_calls; the backend only
 	// needs id/type/function when replaying completed assistant calls.
-	msgs := make([]sdk.Message, 0, len(messages)+1)
-	hasUserMessage := false
+	msgs := make([]sdk.Message, 0, len(messages))
 	for _, m := range messages {
-		if m.Role == "user" {
-			hasUserMessage = true
-		}
 		var sdkTCs []sdk.ToolCall
 		if len(m.ToolCalls) > 0 {
 			sdkTCs = make([]sdk.ToolCall, len(m.ToolCalls))
@@ -358,9 +365,6 @@ func convertOpenAIMessagesToSDK(messages []openAIMessage) []sdk.Message {
 			}
 		}
 		msgs = append(msgs, msg)
-	}
-	if len(messages) > 0 && !hasUserMessage {
-		msgs = append(msgs, sdk.Message{Role: "user", Content: ""})
 	}
 	return msgs
 }

@@ -15,32 +15,28 @@
 package main
 
 import (
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/dashscope/dashscope-confidential-maas/pkg/transparency"
 )
 
-const supportedContainerArtifactKey = transparency.MeasurementTypeCMAASRuntime
-
 type componentPaths map[string]string
 
-type releaseArtifactVerifier interface {
-	Verify(name, path string, measurement transparency.Measurement) (artifactVerification, error)
-}
-
-type releaseArtifactVerifierFunc func(name, path string, measurement transparency.Measurement) (artifactVerification, error)
-
-func (f releaseArtifactVerifierFunc) Verify(name, path string, measurement transparency.Measurement) (artifactVerification, error) {
-	return f(name, path, measurement)
-}
-
-var releaseArtifactVerifiers = map[string]releaseArtifactVerifier{
-	supportedContainerArtifactKey: releaseArtifactVerifierFunc(verifyCMAASRuntimeOCIArtifact),
+// Registration order defines both verification and display order.
+var releaseArtifactVerifiers = []struct {
+	Name   string
+	Verify func(string, string, transparency.Measurement) (artifactVerification, error)
+}{
+	{transparency.MeasurementTypeTDShim, verifyTDShimArtifact},
+	{transparency.MeasurementTypeTDKernel, verifyTDKernelArtifact},
+	{transparency.MeasurementTypeCMAASRuntime, verifyCMAASRuntimeOCIArtifact},
 }
 
 type artifactVerification struct {
@@ -124,7 +120,10 @@ func runReleaseVerifyArtifacts(args []string, out io.Writer) error {
 
 	printAuditInput(out, input)
 	fmt.Fprintln(out, "Checks:")
-	for _, result := range verified {
+	for i, result := range verified {
+		if i > 0 {
+			fmt.Fprintln(out)
+		}
 		printArtifactVerificationDetails(out, result)
 	}
 	if len(unchecked) > 0 {
@@ -174,14 +173,21 @@ func dumpManifest(out io.Writer, input auditInput, manifest *transparency.Releas
 
 func verifyArtifacts(manifest *transparency.ReleaseManifest, artifacts componentPaths) ([]artifactVerification, []string, error) {
 	if len(artifacts) == 0 {
-		return nil, nil, fmt.Errorf("expected --artifact %s=artifact_path", supportedContainerArtifactKey)
+		return nil, nil, fmt.Errorf("expected --artifact measurement_type=artifact_path (at least one)")
 	}
 
+	supported := supportedArtifactNames()
+	for name := range artifacts {
+		if !slices.Contains(supported, name) {
+			return nil, nil, fmt.Errorf("artifact %q is not supported; supported artifacts: %s", name, strings.Join(supported, ", "))
+		}
+	}
 	var verified []artifactVerification
-	for name, path := range artifacts {
-		verifier, ok := releaseArtifactVerifiers[name]
-		if !ok {
-			return nil, nil, fmt.Errorf("artifact %q is not supported; supported artifacts: %s", name, strings.Join(supportedArtifactNames(), ", "))
+	for _, verifier := range releaseArtifactVerifiers {
+		name := verifier.Name
+		path, supplied := artifacts[name]
+		if !supplied {
+			continue
 		}
 		m, ok := manifest.FindMeasurement(name)
 		if !ok {
@@ -194,9 +200,6 @@ func verifyArtifacts(manifest *transparency.ReleaseManifest, artifacts component
 		verified = append(verified, result)
 	}
 
-	sort.Slice(verified, func(i, j int) bool {
-		return verified[i].Name < verified[j].Name
-	})
 	verifiedNames := make([]string, 0, len(verified))
 	for _, item := range verified {
 		verifiedNames = append(verifiedNames, item.Name)
@@ -206,10 +209,9 @@ func verifyArtifacts(manifest *transparency.ReleaseManifest, artifacts component
 
 func supportedArtifactNames() []string {
 	names := make([]string, 0, len(releaseArtifactVerifiers))
-	for name := range releaseArtifactVerifiers {
-		names = append(names, name)
+	for _, verifier := range releaseArtifactVerifiers {
+		names = append(names, verifier.Name)
 	}
-	sort.Strings(names)
 	return names
 }
 
@@ -243,12 +245,34 @@ func measurementDigest(m transparency.Measurement, expectedAlgorithm string) (st
 	return value, nil
 }
 
+func plainHexMeasurement(measurement transparency.Measurement) (string, error) {
+	value, err := measurement.StringValue()
+	if err != nil {
+		return "", err
+	}
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", fmt.Errorf("empty measurement value")
+	}
+	if value != strings.ToLower(value) {
+		return "", fmt.Errorf("measurement value must use lowercase hex")
+	}
+	if _, err := hex.DecodeString(value); err != nil {
+		return "", fmt.Errorf("measurement value is not valid hex: %w", err)
+	}
+	return value, nil
+}
+
 func printArtifactVerificationDetails(out io.Writer, result artifactVerification) {
 	fmt.Fprintf(out, "[*] %s artifact verify: PASS\n", result.Name)
 	fmt.Fprintf(out, "  verifier: %s\n", result.Verifier)
 	fmt.Fprintf(out, "  path: %s\n", displayPath(result.Path))
+	width := 0
 	for _, detail := range result.Details {
-		fmt.Fprintf(out, "  %s: %s\n", detail.Label, detail.Value)
+		width = max(width, len(detail.Label))
+	}
+	for _, detail := range result.Details {
+		fmt.Fprintf(out, "  %-*s %s\n", width+1, detail.Label+":", detail.Value)
 	}
 }
 
@@ -262,7 +286,19 @@ func displayPath(path string) string {
 
 func sortedMeasurements(manifest *transparency.ReleaseManifest) []transparency.Measurement {
 	measurements := append([]transparency.Measurement(nil), manifest.Measurements...)
+	order := make(map[string]int, len(releaseArtifactVerifiers))
+	for i, verifier := range releaseArtifactVerifiers {
+		order[verifier.Name] = i
+	}
 	sort.Slice(measurements, func(i, j int) bool {
+		iOrder, iKnown := order[measurements[i].Type]
+		jOrder, jKnown := order[measurements[j].Type]
+		if iKnown != jKnown {
+			return iKnown
+		}
+		if iOrder != jOrder {
+			return iOrder < jOrder
+		}
 		return measurements[i].Type < measurements[j].Type
 	})
 	return measurements
@@ -283,11 +319,10 @@ func notCheckedMeasurementNames(manifest *transparency.ReleaseManifest, checked 
 		checkedSet[name] = true
 	}
 	var names []string
-	for _, measurement := range manifest.Measurements {
+	for _, measurement := range sortedMeasurements(manifest) {
 		if !checkedSet[measurement.Type] {
 			names = append(names, measurement.Type)
 		}
 	}
-	sort.Strings(names)
 	return names
 }

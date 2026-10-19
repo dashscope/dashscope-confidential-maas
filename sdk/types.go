@@ -265,14 +265,26 @@ type TokenUsage struct {
 	CompletionTokens        int                    `json:"output_tokens"`
 	TotalTokens             int                    `json:"total_tokens"`
 	PromptTokensDetails     map[string]interface{} `json:"prompt_tokens_details,omitempty"`
+	InputTokensDetails      map[string]interface{} `json:"input_tokens_details,omitempty"`
 	CompletionTokensDetails map[string]interface{} `json:"output_tokens_details,omitempty"`
 	ReasoningTokens         *int                   `json:"-"` // normalized from output_tokens_details
 }
 
-// normalizeReasoningTokens backfills the top-level ReasoningTokens from the
-// gateway's output_tokens_details map.
-func (u *TokenUsage) normalizeReasoningTokens() {
-	if u == nil || u.ReasoningTokens != nil {
+// normalizeTokenDetails combines DashScope modality details with legacy prompt
+// details and backfills ReasoningTokens from output_tokens_details.
+func (u *TokenUsage) normalizeTokenDetails() {
+	if u == nil {
+		return
+	}
+	if len(u.InputTokensDetails) > 0 {
+		if u.PromptTokensDetails == nil {
+			u.PromptTokensDetails = make(map[string]interface{}, len(u.InputTokensDetails))
+		}
+		for key, value := range u.InputTokensDetails {
+			u.PromptTokensDetails[key] = value
+		}
+	}
+	if u.ReasoningTokens != nil {
 		return
 	}
 	if u.CompletionTokensDetails == nil {
@@ -453,9 +465,15 @@ type AttestationResult struct {
 
 // Options configures the client
 type Options struct {
-	Endpoint       string        // Model Studio gateway endpoint
-	APIKey         string        // API key for authentication
-	Model          string        // Model name for gateway routing
+	Endpoint string // Model Studio gateway endpoint
+	APIKey   string // API key for authentication
+	Model    string // Model name for gateway routing
+
+	// ProxyURL sets an HTTP(S) forward proxy for gateway and PCCS requests.
+	// It overrides environment rules, including NO_PROXY. Empty preserves the
+	// defaults: HTTP/PCCS use environment proxies; WebSocket connects directly.
+	ProxyURL string
+
 	ReuseSession   bool          // Legacy transport compatibility option
 	PubKeyCacheTTL time.Duration // Public key cache TTL (default: 12h, -1 to disable cache)
 

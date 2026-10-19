@@ -20,21 +20,21 @@ import (
 	"net/http"
 )
 
-func (st *modelState) chat(ctx context.Context, m *SessionManager, base, sessionID string, req *ChatCompletionRequest) (*ChatCompletion, error) {
-	session, err := st.sessionForRequest(ctx, m, base, sessionID)
+func (st *modelState) chat(ctx context.Context, m *SessionManager, apiKey, base, sessionID string, req *ChatCompletionRequest) (*ChatCompletion, error) {
+	session, err := st.sessionForRequest(ctx, m, apiKey, base, sessionID)
 	if err != nil {
 		return managerCompletionForError(nil, err), err
 	}
 
 	if req.Stream {
-		return st.performInferenceStream(ctx, m, base, sessionID, session, req)
+		return st.performInferenceStream(ctx, m, apiKey, base, session, req)
 	}
 
 	var completion *ChatCompletion
-	session, _, err = st.withRecovery(ctx, m, base, session, func(s *Session, attempt int) error {
+	session, _, err = st.withRecovery(ctx, m, apiKey, base, session, func(s *Session, attempt int) error {
 		debugf("manager inference request started model=%q session_id_hash=%q session_key_id_hash=%q attempt=%d", st.model, shortSessionID(s.ID), shortSessionID(s.KeyID), attempt)
 		var fnErr error
-		completion, fnErr = m.performInference(ctx, st, s, req)
+		completion, fnErr = m.performInference(ctx, st, apiKey, s, req)
 		return fnErr
 	})
 	if err != nil {
@@ -56,12 +56,12 @@ func (st *modelState) chat(ctx context.Context, m *SessionManager, base, session
 // when the budget is exhausted on a recoverable failure the failed session is
 // dropped from the cache, so the next request does not start from a
 // confirmed-bad key.
-func (st *modelState) withRecovery(ctx context.Context, m *SessionManager, base string, session *Session, fn func(s *Session, attempt int) error) (*Session, int, error) {
+func (st *modelState) withRecovery(ctx context.Context, m *SessionManager, apiKey, base string, session *Session, fn func(s *Session, attempt int) error) (*Session, int, error) {
 	err := fn(session, 0)
 	attempt := 0
 	for attempt < m.maxRetries && isRecoverableHTTPSessionError(err) {
 		debugf("manager recovery scheduled model=%q session_id_hash=%q session_key_id_hash=%q request_id=%q attempt=%d", st.model, shortSessionID(session.ID), shortSessionID(session.KeyID), RequestIDFromError(err), attempt+1)
-		recovered, recoverErr := st.refreshSession(ctx, m, base, recoveryTarget(base, session, attempt), session)
+		recovered, recoverErr := st.refreshSession(ctx, m, apiKey, base, recoveryTarget(base, session, attempt), session)
 		if recoverErr != nil {
 			return session, attempt, recoverErr
 		}
@@ -84,12 +84,12 @@ func managerCompletionForError(session *Session, err error) *ChatCompletion {
 	return completion
 }
 
-func (m *SessionManager) performInference(ctx context.Context, st *modelState, session *Session, req *ChatCompletionRequest) (*ChatCompletion, error) {
+func (m *SessionManager) performInference(ctx context.Context, st *modelState, apiKey string, session *Session, req *ChatCompletionRequest) (*ChatCompletion, error) {
 	inferReq, err := buildInferenceRequest(ctx, session.Key, session.KeyID, st.model, st.route, req)
 	if err != nil {
 		return nil, err
 	}
-	httpResp, err := postDashScopeHTTP(ctx, m.httpClient, st.endpoint, m.apiKey, session.ID, m.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(inferReq))
+	httpResp, err := postDashScopeHTTP(ctx, m.httpClient, st.endpoint, apiKey, session.ID, m.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(inferReq))
 	if err != nil {
 		return nil, decryptHTTPGatewayError(err, session.Key)
 	}
@@ -109,7 +109,7 @@ func (m *SessionManager) performInference(ctx context.Context, st *modelState, s
 	return completion, nil
 }
 
-func (st *modelState) performInferenceStream(ctx context.Context, m *SessionManager, base, sessionID string, session *Session, req *ChatCompletionRequest) (*ChatCompletion, error) {
+func (st *modelState) performInferenceStream(ctx context.Context, m *SessionManager, apiKey, base string, session *Session, req *ChatCompletionRequest) (*ChatCompletion, error) {
 	streamCtx, cleanupStream := m.streamContext(ctx)
 	streamStarted := false
 	defer func() {
@@ -127,13 +127,13 @@ func (st *modelState) performInferenceStream(ctx context.Context, m *SessionMana
 	}
 
 	var httpResp *http.Response
-	currentSession, attemptsUsed, err := st.withRecovery(streamCtx, m, base, session, func(s *Session, attempt int) error {
+	currentSession, attemptsUsed, err := st.withRecovery(streamCtx, m, apiKey, base, session, func(s *Session, attempt int) error {
 		inferReq, buildErr := buildInferenceRequest(streamCtx, s.Key, s.KeyID, st.model, st.route, inferReqSource)
 		if buildErr != nil {
 			return buildErr
 		}
 		debugf("manager inference stream request started model=%q session_id_hash=%q session_key_id_hash=%q attempt=%d", st.model, shortSessionID(s.ID), shortSessionID(s.KeyID), attempt)
-		resp, openErr := postDashScopeHTTPStream(streamCtx, m.httpClient, st.endpoint, m.apiKey, s.ID, m.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(inferReq))
+		resp, openErr := postDashScopeHTTPStream(streamCtx, m.httpClient, st.endpoint, apiKey, s.ID, m.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(inferReq))
 		if openErr != nil {
 			openErr = decryptHTTPGatewayError(openErr, s.Key)
 			debugf("manager inference stream open failed model=%q session_id_hash=%q request_id=%q attempt=%d recoverable=%t error=%v", st.model, shortSessionID(s.ID), RequestIDFromError(openErr), attempt, isRecoverableHTTPSessionError(openErr), openErr)
@@ -176,7 +176,7 @@ func (st *modelState) performInferenceStream(ctx context.Context, m *SessionMana
 			}
 			debugf("manager inference stream read failed model=%q session_id_hash=%q request_id=%q attempt=%d delivered=%t retry=%t error=%v", st.model, shortSessionID(currentSession.ID), completion.RequestID, attempt, delivered, retry, readErr)
 			for retry && attempt < m.maxRetries {
-				recovered, recoverErr := st.refreshSession(streamCtx, m, base, recoveryTarget(base, currentSession, attempt), currentSession)
+				recovered, recoverErr := st.refreshSession(streamCtx, m, apiKey, base, recoveryTarget(base, currentSession, attempt), currentSession)
 				if recoverErr != nil {
 					completion.Error = recoverErr
 					return
@@ -190,7 +190,7 @@ func (st *modelState) performInferenceStream(ctx context.Context, m *SessionMana
 					return
 				}
 				var reopenErr error
-				httpResp, reopenErr = postDashScopeHTTPStream(streamCtx, m.httpClient, st.endpoint, m.apiKey, currentSession.ID, m.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(inferReq))
+				httpResp, reopenErr = postDashScopeHTTPStream(streamCtx, m.httpClient, st.endpoint, apiKey, currentSession.ID, m.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(inferReq))
 				if reopenErr != nil {
 					reopenErr = decryptHTTPGatewayError(reopenErr, currentSession.Key)
 				}

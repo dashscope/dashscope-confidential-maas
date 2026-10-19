@@ -170,6 +170,15 @@ func NewClient(opts *Options) (*Client, error) {
 		return nil, err
 	}
 
+	httpClient, err := utils.NewHTTPClientWithProxy(opts.ProxyURL, time.Hour)
+	if err != nil {
+		return nil, err
+	}
+	quoteVerifier, err := tdx.NewQuoteVerifierWithProxy("", opts.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
+
 	streamShutdown, cancelStreams := context.WithCancel(context.Background())
 	client := &Client{
 		endpoint:                     endpoint,
@@ -186,13 +195,14 @@ func NewClient(opts *Options) (*Client, error) {
 		reportWriter:                 rw,
 		transparencyServices:         transparencyServices,
 		teeVerifiers: map[string]teeVerifier{
-			"TDX": &tdxVerifier{quoteVerifier: tdx.NewQuoteVerifier("")},
+			"TDX": &tdxVerifier{quoteVerifier: quoteVerifier},
 		},
 	}
 	if httpEndpoint {
-		client.transport = newHTTPTransport(client)
+		client.transport = newHTTPTransport(client, httpClient)
 	} else {
-		client.transport = newWebSocketTransport(client)
+		proxyTransport, _ := httpClient.Transport.(*http.Transport)
+		client.transport = newWebSocketTransport(client, proxyTransport)
 	}
 	return client, nil
 }

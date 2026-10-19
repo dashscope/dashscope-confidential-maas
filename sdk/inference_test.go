@@ -16,8 +16,10 @@ package sdk
 
 import (
 	"context"
+	"encoding/base64"
 	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -253,33 +255,45 @@ func TestEncryptOutboundMessagesEncryptsToolCallNameAndArguments(t *testing.T) {
 
 // TestEncryptOutboundMessagesEncryptsMultimodalContent verifies multimodal text and image data stay encrypted on the wire.
 func TestEncryptOutboundMessagesEncryptsMultimodalContent(t *testing.T) {
-	sessionKey := []byte("0123456789abcdef0123456789abcdef")
-	imageDataURL := "data:image/png;base64,iVBORw0KGgo="
-	messages := []Message{{
-		Role: "user",
-		ContentParts: []ContentPart{
-			{Type: "text", Text: "describe private image"},
-			{Type: "image_url", ImageURL: &ImageURL{URL: imageDataURL, Detail: "auto"}},
-		},
-	}}
+	for _, role := range []string{"user", "tool"} {
+		t.Run(role, func(t *testing.T) {
+			toolCallID := ""
+			if role == "tool" {
+				toolCallID = "call-image"
+			}
+			sessionKey := []byte("0123456789abcdef0123456789abcdef")
+			imageDataURL := "data:image/png;base64,iVBORw0KGgo="
+			messages := []Message{{
+				Role:       role,
+				ToolCallID: toolCallID,
+				ContentParts: []ContentPart{
+					{Type: "text", Text: "describe private image"},
+					{Type: "image_url", ImageURL: &ImageURL{URL: imageDataURL, Detail: "auto"}},
+				},
+			}}
 
-	encrypted, err := encryptOutboundMessages(context.Background(), messages, sessionKey)
-	require.NoError(t, err)
-	require.Len(t, encrypted, 1)
-	require.Len(t, encrypted[0].ContentParts, 2)
+			encrypted, err := encryptOutboundMessages(context.Background(), messages, sessionKey)
+			require.NoError(t, err)
+			require.Len(t, encrypted, 1)
+			require.Len(t, encrypted[0].ContentParts, 2)
 
-	assert.Empty(t, encrypted[0].Content)
-	assert.NotContains(t, encrypted[0].ContentParts[0].Text, "describe private image")
-	assert.NotContains(t, encrypted[0].ContentParts[1].ImageURL.URL, "data:image/png")
+			assert.Equal(t, role, encrypted[0].Role)
+			assert.Equal(t, toolCallID, encrypted[0].ToolCallID)
+			assert.Equal(t, imageDataURL, messages[0].ContentParts[1].ImageURL.URL)
+			assert.Empty(t, encrypted[0].Content)
+			assert.NotContains(t, encrypted[0].ContentParts[0].Text, "describe private image")
+			assert.NotContains(t, encrypted[0].ContentParts[1].ImageURL.URL, "data:image/png")
 
-	decryptedText, err := decryptContent(encrypted[0].ContentParts[0].Text, sessionKey)
-	require.NoError(t, err)
-	assert.Equal(t, "describe private image", decryptedText)
+			decryptedText, err := decryptContent(encrypted[0].ContentParts[0].Text, sessionKey)
+			require.NoError(t, err)
+			assert.Equal(t, "describe private image", decryptedText)
 
-	decryptedImage, err := decryptContent(encrypted[0].ContentParts[1].ImageURL.URL, sessionKey)
-	require.NoError(t, err)
-	assert.Equal(t, imageDataURL, decryptedImage)
-	assert.Equal(t, "auto", encrypted[0].ContentParts[1].ImageURL.Detail)
+			decryptedImage, err := decryptContent(encrypted[0].ContentParts[1].ImageURL.URL, sessionKey)
+			require.NoError(t, err)
+			assert.Equal(t, imageDataURL, decryptedImage)
+			assert.Equal(t, "auto", encrypted[0].ContentParts[1].ImageURL.Detail)
+		})
+	}
 }
 
 // TestEncryptOutboundMessagesPreservesEmptyTextContentPart verifies an explicit empty text part survives transport unchanged.
@@ -386,6 +400,55 @@ func TestExtractResponseContentIncludesReasoningAliases(t *testing.T) {
 	}
 	if usage.ReasoningTokens == nil || *usage.ReasoningTokens != 1 {
 		t.Fatalf("reasoning_tokens normalization mismatch: %#v", usage.ReasoningTokens)
+	}
+}
+
+// TestInferenceUsageCompatibility exercises gateway JSON on both SDK response paths.
+func TestInferenceUsageCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		name, details, expected string
+	}{
+		{"TextOnly", `"prompt_tokens_details":{"cached_tokens":32}`, `{"cached_tokens":32}`},
+		{"LegacyImage", `"prompt_tokens_details":{"cached_tokens":32,"image_tokens":500}`, `{"cached_tokens":32,"image_tokens":500}`},
+		{"VL", `"prompt_tokens_details":{"cached_tokens":32,"image_tokens":500},"input_tokens_details":{"image_tokens":500,"text_tokens":100},"image_tokens":500`, `{"cached_tokens":32,"image_tokens":500,"text_tokens":100}`},
+		{"CanonicalOnly", `"input_tokens_details":{"image_tokens":500,"text_tokens":100}`, `{"image_tokens":500,"text_tokens":100}`},
+		{"CanonicalPreferred", `"prompt_tokens_details":{"cached_tokens":32,"image_tokens":499},"input_tokens_details":{"image_tokens":500,"text_tokens":100}`, `{"cached_tokens":32,"image_tokens":500,"text_tokens":100}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wireUsage := json.RawMessage(`{"input_tokens":600,"output_tokens":2,"total_tokens":602,"output_tokens_details":{"reasoning_tokens":1},` + tc.details + `}`)
+			_, usage, err := parseInferenceResponse(&DashScopeMessage{Payload: DashScopePayload{
+				Output: json.RawMessage(`{"choices":[{"index":0,"message":{"role":"assistant"},"finish_reason":"stop"}]}`),
+				Usage:  wireUsage,
+			}})
+			require.NoError(t, err)
+			assert.Equal(t, 600, usage.PromptTokens)
+			assert.Equal(t, 2, usage.CompletionTokens)
+			assert.Equal(t, 602, usage.TotalTokens)
+			assert.Equal(t, Int(1), usage.ReasoningTokens)
+			details, err := json.Marshal(usage.PromptTokensDetails)
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.expected, string(details))
+			var gatewayUsage struct {
+				InputTokensDetails map[string]interface{} `json:"input_tokens_details"`
+			}
+			require.NoError(t, json.Unmarshal(wireUsage, &gatewayUsage))
+			assert.Equal(t, gatewayUsage.InputTokensDetails, usage.InputTokensDetails, "preserve gateway details separately from the legacy cache map")
+			completion := &ChatCompletion{}
+			chunks := make(chan ChatCompletionChunk, 1)
+			response := &DashScopeMessage{Payload: DashScopePayload{
+				Output: json.RawMessage(`{"choices":[{"index":0,"delta":{"role":"assistant"}}]}`),
+				Usage:  wireUsage,
+			}}
+			done, _, err := handleStreamMessage(context.Background(), response, nil, completion, chunks)
+			require.NoError(t, err)
+			assert.False(t, done)
+			assert.Equal(t, TokenUsage{}, completion.Usage, "intermediate packets must not publish final usage")
+			response.Payload.Output = json.RawMessage(`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`)
+			done, _, err = handleStreamMessage(context.Background(), response, nil, completion, chunks)
+			require.NoError(t, err)
+			assert.True(t, done)
+			assert.Equal(t, usage, completion.Usage)
+		})
 	}
 }
 
@@ -588,4 +651,85 @@ func TestReasoningHistorySerializationAndEncryption(t *testing.T) {
 	_, err = encryptOutboundMessages(context.Background(), []Message{{Role: "tool", ReasoningContent: "invalid"}}, key)
 	var validation *ValidationError
 	assert.ErrorAs(t, err, &validation)
+}
+
+// TestEncryptOutboundMessagesAcceptsImageFormatsAndLargeInput verifies image transport does not impose model-specific format or size limits.
+func TestEncryptOutboundMessagesAcceptsImageFormatsAndLargeInput(t *testing.T) {
+	sessionKey := []byte("0123456789abcdef0123456789abcdef")
+	for _, mediaType := range []string{"image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp", "image/tiff", "image/heic", "image/avif"} {
+		t.Run(mediaType, func(t *testing.T) {
+			dataURL := "data:" + mediaType + ";base64,aGVsbG8="
+			messages := []Message{{Role: "user", ContentParts: []ContentPart{{Type: "image_url", ImageURL: &ImageURL{URL: dataURL}}}}}
+			encrypted, err := encryptOutboundMessages(context.Background(), messages, sessionKey)
+			require.NoError(t, err)
+			ciphertext := encrypted[0].ContentParts[0].ImageURL.URL
+			assert.NotContains(t, ciphertext, "data:image/")
+			plaintext, err := decryptContent(ciphertext, sessionKey)
+			require.NoError(t, err)
+			assert.Equal(t, dataURL, plaintext)
+			assert.Equal(t, dataURL, messages[0].ContentParts[0].ImageURL.URL)
+		})
+	}
+	t.Run("AboveFormer20MiBLimit", func(t *testing.T) {
+		dataURL := "data:image/tiff;base64," + base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", 20*1024*1024+1)))
+		messages := []Message{{Role: "user", ContentParts: []ContentPart{{Type: "image_url", ImageURL: &ImageURL{URL: dataURL}}}}}
+		encrypted, err := encryptOutboundMessages(context.Background(), messages, sessionKey)
+		require.NoError(t, err)
+		plaintext, err := decryptContent(encrypted[0].ContentParts[0].ImageURL.URL, sessionKey)
+		require.NoError(t, err)
+		assert.True(t, dataURL == plaintext, "the full Data URL must survive encryption without truncation")
+	})
+}
+
+// TestEncryptOutboundMessagesRejectsMalformedImageInput verifies image validation still fails before encryption.
+func TestEncryptOutboundMessagesRejectsMalformedImageInput(t *testing.T) {
+	for _, dataURL := range []string{
+		"data:image/png;base64,%%%",
+		"data:image/png;base64",
+		"data:image/png,hello",
+		"data:text/plain;base64,aGVsbG8=",
+		"data:image/;base64,aGVsbG8=",
+	} {
+		t.Run(dataURL, func(t *testing.T) {
+			messages := []Message{{Role: "user", ContentParts: []ContentPart{{Type: "image_url", ImageURL: &ImageURL{URL: dataURL}}}}}
+			encrypted, err := encryptOutboundMessages(context.Background(), messages, []byte("0123456789abcdef0123456789abcdef"))
+			var validationErr *ValidationError
+			require.ErrorAs(t, err, &validationErr)
+			assert.Nil(t, encrypted)
+		})
+	}
+}
+
+// TestEncryptOutboundMessagesRejectsRemoteImageInput verifies no URL or local path can reach a download path.
+func TestEncryptOutboundMessagesRejectsRemoteImageInput(t *testing.T) {
+	for _, input := range []string{"https://example.com/a.png", "http://example.com/a.png", "https://127.0.0.1/a.png", "file:///tmp/a.png", "/images/a.png", "data:image/png;base64,", "data:image/png;base64junk,aGVsbG8="} {
+		t.Run(input, func(t *testing.T) {
+			_, err := encryptContentParts(context.Background(), 0, []ContentPart{{Type: "image_url", ImageURL: &ImageURL{URL: input}}}, []byte("0123456789abcdef0123456789abcdef"))
+			require.Error(t, err)
+		})
+	}
+}
+
+// TestEncryptOutboundMessagesRejectsConflictingContent rejects unencrypted extra fields before building an outbound message.
+func TestEncryptOutboundMessagesRejectsConflictingContent(t *testing.T) {
+	for _, part := range []ContentPart{
+		{Type: "text", Text: "private-text", ImageURL: &ImageURL{URL: "data:image/png;base64,aGVsbG8="}},
+		{Type: "text", ImageURL: &ImageURL{}},
+		{Type: "image_url", Text: "private-text", ImageURL: &ImageURL{URL: "data:image/png;base64,aGVsbG8="}},
+		{Type: "image_url", Text: " ", ImageURL: &ImageURL{URL: "data:image/png;base64,aGVsbG8="}},
+	} {
+		t.Run(part.Type+part.Text, func(t *testing.T) {
+			for _, role := range []string{"user", "tool"} {
+				messages := []Message{{Role: role, ContentParts: []ContentPart{part}}}
+				encrypted, err := encryptOutboundMessages(context.Background(), messages, []byte("0123456789abcdef0123456789abcdef"))
+				var validationErr *ValidationError
+				require.ErrorAs(t, err, &validationErr)
+				assert.Nil(t, encrypted)
+				assert.Contains(t, err.Error(), "separate content parts")
+				assert.NotContains(t, err.Error(), "private-text")
+				assert.NotContains(t, err.Error(), "aGVsbG8=")
+				assert.Equal(t, part, messages[0].ContentParts[0])
+			}
+		})
+	}
 }

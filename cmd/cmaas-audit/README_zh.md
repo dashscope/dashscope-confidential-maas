@@ -19,7 +19,7 @@ make cmaas-audit
 
 - 本地透明度报告：CMaaS 客户端 SDK 生成的 JSONL 文件。每一行对应一次请求，使用 `--request-id` 选择需要审计的记录。报告记录保存证明材料 ID 和本次会话绑定字段；可复用的 TEE 证明材料保存在同目录下的 `attestation-materials/`，审计工具会自动加载。
 
-下文使用 `examples/reports.jsonl` 以及示例请求 ID `d0e30a62-68ee-92fd-9b5b-00646ec26f02` 进行演示。
+下文使用 `examples/reports.jsonl` 以及示例请求 ID `045a45bc-6023-9bed-97af-8026214d220e` 进行演示。
 
 ## 验证 TEE 证明
 
@@ -28,7 +28,7 @@ make cmaas-audit
 ```bash
 cmaas-audit attestation verify \
   --report examples/reports.jsonl \
-  --request-id d0e30a62-68ee-92fd-9b5b-00646ec26f02
+  --request-id 045a45bc-6023-9bed-97af-8026214d220e
 ```
 
 该命令会验证以下内容：
@@ -42,7 +42,7 @@ cmaas-audit attestation verify \
 验证通过时，工具会先展示每个检查项，再在最后给出总体验证结果：
 
 ```text
-Request ID: d0e30a62-68ee-92fd-9b5b-00646ec26f02
+Request ID: 045a45bc-6023-9bed-97af-8026214d220e
 TEE type: TDX
 Checks:
 [*] TDX quote verify: PASS
@@ -51,25 +51,25 @@ Checks:
   debug enabled: false
 [*] Report data binding check: PASS
   binding: quote.reportdata == hex(sha256(server_public_key))
-  computed server public key hash: b76070...
-  quote reportdata: b76070...
+  computed server public key hash: 2604427fd320...
+  quote reportdata: 2604427fd320...
 [*] Eventlog replay verify: PASS
   replay: RTMR = SHA384(previous RTMR || event digest)
-  events replayed: 16
+  events replayed: 17
   RTMR0:
-    quote:    ddcb00...
-    replayed: ddcb00...
+    quote:    5b98dffb194f...
+    replayed: 5b98dffb194f...
   RTMR1:
-    quote:    799266...
-    replayed: 799266...
+    quote:    9b059ffe3115...
+    replayed: 9b059ffe3115...
   RTMR2:
-    quote:    000000...
-    replayed: 000000...
+    quote:    000000000000...
+    replayed: 000000000000...
   RTMR3:
-    quote:    652655...
-    replayed: 652655...
+    quote:    fd90786d5a9d...
+    replayed: fd90786d5a9d...
 [*] Release manifest measurement check: PASS
-  measurements: container.image.cmaas-runtime
+  measurements: tdx.td-shim, tdx.kernel, container.image.cmaas-runtime
 Attestation verify: PASS
 ```
 
@@ -82,45 +82,60 @@ Attestation verify: PASS
 ```bash
 cmaas-audit transparency-log list \
   --report examples/reports.jsonl \
-  --request-id d0e30a62-68ee-92fd-9b5b-00646ec26f02
+  --request-id 045a45bc-6023-9bed-97af-8026214d220e
 ```
 
 输出示例：
 
 ```text
-Request ID: d0e30a62-68ee-92fd-9b5b-00646ec26f02
-Transparency log entries: 1
+Request ID: 045a45bc-6023-9bed-97af-8026214d220e
+Transparency log entries: 2
 Entry 1 (rekor-v1):
   URL: https://rekor.sigstore.dev
-  log index: 2279770888
-  integrated time: 2026-07-29T07:26:56Z
-  inclusion proof index: 2157866626
+  log index: 2907916344
+  integrated time: 2026-09-22T04:19:31Z
+  inclusion proof index: 2786012082
   tree ID: 1193050959916656506
+Entry 2 (rekor-v1):
+  URL: https://rekor.openanolis.cn
+  log index: 17
+  integrated time: 2026-09-22T04:19:32Z
+  inclusion proof index: 17
+  tree ID: 214797167603763752
 ```
 
 可使用 `transparency-log verify` 命令从本地透明度报告中选择某个请求，验证对应透明日志条目：
 
 ```bash
 cmaas-audit transparency-log verify \
+  --rekor-url https://rekor.sigstore.dev \
+  --rekor-url https://rekor.openanolis.cn \
   --report examples/reports.jsonl \
-  --request-id d0e30a62-68ee-92fd-9b5b-00646ec26f02
+  --request-id 045a45bc-6023-9bed-97af-8026214d220e
 ```
 
 该命令用于验证投递到指定透明日志服务的日志条目。未指定 `--rekor-url` 时默认使用 `https://rekor.sigstore.dev`，指定后则使用显式配置的 URL，需要选择多个服务时可重复传入该参数。
 
-验证时，工具根据条目 checkpoint 中的 tree ID 从对应 Rekor 获取日志公钥，用于验证 checkpoint、SET 和 inclusion proof。发布清单的 payload hash 和 DSSE 签名也会一并验证；DSSE 签名公钥默认使用工具内置值，也可通过 `--log-entry-public-key log-entry.pem` 指定。
+验证时，工具根据条目 checkpoint 中的 tree ID 从对应 Rekor 获取日志公钥，用于验证 checkpoint、SET 和 inclusion proof。发布清单的 payload hash 和 DSSE 签名也会一并验证。DSSE 签名优先使用条目携带的公钥；条目未携带公钥时默认使用工具内置值，也可通过 `--log-entry-public-key log-entry.pem` 指定。
 
 验证通过时，工具会先展示每个检查项，再在最后给出总体验证结果：
 
 ```text
-Request ID: d0e30a62-68ee-92fd-9b5b-00646ec26f02
+Request ID: 045a45bc-6023-9bed-97af-8026214d220e
 Checks:
 [*] Rekor log entry 0: PASS
   log URL: https://rekor.sigstore.dev
-  log index: 2157866626
-  checkpoint tree size: 2157944460
-  checkpoint root hash: 1c87a9...
-  inclusion proof hashes: 23
+  log index: 2786012082
+  checkpoint tree size: 2786012087
+  checkpoint root hash: 93bd9060899b...
+  inclusion proof hashes: 18
+  consistency proof: SKIPPED (no checkpoint-state-dir)
+[*] Rekor log entry 1: PASS
+  log URL: https://rekor.openanolis.cn
+  log index: 17
+  checkpoint tree size: 18
+  checkpoint root hash: 272faf183131...
+  inclusion proof hashes: 2
   consistency proof: SKIPPED (no checkpoint-state-dir)
 Transparency log verify: PASS
 ```
@@ -129,8 +144,10 @@ Transparency log verify: PASS
 
 ```bash
 cmaas-audit transparency-log verify \
+  --rekor-url https://rekor.sigstore.dev \
+  --rekor-url https://rekor.openanolis.cn \
   --report examples/reports.jsonl \
-  --request-id d0e30a62-68ee-92fd-9b5b-00646ec26f02 \
+  --request-id 045a45bc-6023-9bed-97af-8026214d220e \
   --checkpoint-state-dir ./checkpoint-state
 ```
 
@@ -143,16 +160,20 @@ cmaas-audit transparency-log verify \
 ```bash
 cmaas-audit release dump \
   --report examples/reports.jsonl \
-  --request-id d0e30a62-68ee-92fd-9b5b-00646ec26f02
+  --request-id 045a45bc-6023-9bed-97af-8026214d220e
 ```
 
 输出示例：
 
 ```text
-Request ID: d0e30a62-68ee-92fd-9b5b-00646ec26f02
+Request ID: 045a45bc-6023-9bed-97af-8026214d220e
 Release manifest: schemaVersion=1.0.0
+[*] tdx.td-shim
+  value: "fa10811140d4e82f36cb75fb7b63d5c6f8ffd535db649f49defc416fa8fb4440ee96fa40c5d2cfb928325498995e3204"
+[*] tdx.kernel
+  value: "42e16a6b4a374bb215ee8f5f52d8b78ce8ec19f4147a2be8fac06490a3a0cfaffb9324c0b6013bd5f67cc6df1dd8771b"
 [*] container.image.cmaas-runtime
-  value: "sha256:d42f6e1b2aafb59383d0892824aebf5e0a2e27dad989a3fb26552a6e77e4be46"
+  value: "sha256:999eac05dd75e469cf716b411d865a1df7554dc24befd9e971beb33e15d2a866"
 ```
 
 ### 验证发布制品
@@ -161,34 +182,57 @@ Release manifest: schemaVersion=1.0.0
 
 > 发布制品下载地址请联系阿里云获取。
 
-基于本地透明度报告验证容器镜像制品：
+基于本地透明度报告验证组合发布制品：
 
 ```bash
 cmaas-audit release verify-artifacts \
   --report examples/reports.jsonl \
-  --request-id d0e30a62-68ee-92fd-9b5b-00646ec26f02 \
-  --artifact container.image.cmaas-runtime=/path/to/cmaas-runtime-oci.tar
+  --request-id 045a45bc-6023-9bed-97af-8026214d220e \
+  --artifact tdx.td-shim=/path/to/td-shim.bin \
+  --artifact tdx.kernel=/path/to/kernel.bin \
+  --artifact container.image.cmaas-runtime=/path/to/cmaas-runtime.oci.tar
 ```
 
 `--artifact` 使用 `制品类别=本地制品路径` 的格式。
 
-> 当前支持 `container.image.cmaas-runtime` 容器镜像验证。
+当前支持验证的发布制品类型：
 
-验证通过时，工具会输出每个制品的复算过程，并在最后给出总体验证结果：
+- `tdx.td-shim`：TDX 机密虚拟机的引导固件
+- `tdx.kernel`：TDX 机密虚拟机的操作系统内核
+- `container.image.cmaas-runtime`：包含安全代理与推理引擎的业务容器 OCI 镜像
+
+可重复传入 `--artifact` 验证多个制品，未提供本地路径的 measurement 会显示为未检查。
+
+输出示例：
 
 ```text
-Request ID: d0e30a62-68ee-92fd-9b5b-00646ec26f02
+Request ID: 045a45bc-6023-9bed-97af-8026214d220e
 Checks:
+[*] tdx.td-shim artifact verify: PASS
+  verifier: td_shim
+  path: /path/to/td-shim.bin
+  reference measurement (MRTD): fa10811140d4...
+  recomputed measurement:       fa10811140d4...
+  measurement check:            release manifest == recomputed MRTD
+
+[*] tdx.kernel artifact verify: PASS
+  verifier: td_kernel
+  path: /path/to/kernel.bin
+  reference measurement (kernel digest): 42e16a6b4a37...
+  recomputed measurement:                42e16a6b4a37...
+  measurement check:                     release manifest == recomputed kernel digest
+  hash algorithm:                        SHA-384
+  padded kernel size:                    33554432 bytes
+
 [*] container.image.cmaas-runtime artifact verify: PASS
-  verifier: oci_image_archive_integrity
-  path: /absolute/path/to/cmaas-runtime-oci.tar
-  format: oci-archive
-  image manifest digest check: release manifest == OCI index descriptor == computed manifest blob digest
-  release manifest digest: sha256:d42f6e1b...
-  OCI index descriptor digest: sha256:d42f6e1b...
-  OCI manifest blob: blobs/sha256/d42f6e1b...
-  computed image manifest digest: sha256:d42f6e1b...
-  OCI config blob check: size and sha256 match descriptor (sha256:...)
-  OCI layer blob check: 57 blobs; size and sha256 match descriptors
+  verifier: oci_image
+  path: /path/to/cmaas-runtime.oci.tar
+  reference measurement (OCI digest): sha256:999eac05dd75...
+  recomputed measurement:             sha256:999eac05dd75...
+  measurement check:                  release manifest == recomputed OCI digest
+  format:                             oci-archive
+  root object:                        image manifest (referenced by index.json)
+  verified content:                   indexes: 0, manifests: 1, configs: 1, layers: 59
+  blob checks:                        descriptor sizes and SHA-256 digests verified
 Release artifacts verify: PASS
 ```

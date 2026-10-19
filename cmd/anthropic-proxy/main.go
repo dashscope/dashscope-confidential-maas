@@ -46,6 +46,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dashscope/dashscope-confidential-maas/pkg/utils"
 	"github.com/dashscope/dashscope-confidential-maas/sdk"
 
 	"github.com/google/uuid"
@@ -357,10 +358,11 @@ func validateMessagesRequestFields(body []byte) error {
 // ---- HTTP handler ----
 
 type handler struct {
-	manager         *sdk.SessionManager
-	models          []string
-	servedModelName string
-	inferenceSlots  chan struct{}
+	manager           *sdk.SessionManager
+	apiKeyPassthrough bool
+	models            []string
+	servedModelName   string
+	inferenceSlots    chan struct{}
 }
 
 type bodyLogResponseWriter struct {
@@ -598,6 +600,14 @@ func (h *handler) messages(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, http.StatusBadRequest, "", err.Error(), requestID)
 		return
 	}
+	headers := r.Header
+	if h.apiKeyPassthrough {
+		headers, err = requestAPIKeyHeaders(headers)
+		if err != nil {
+			writeSDKError(w, err, requestID)
+			return
+		}
+	}
 	if !h.acquireInferenceSlot(w, requestID) {
 		return
 	}
@@ -609,7 +619,7 @@ func (h *handler) messages(w http.ResponseWriter, r *http.Request) {
 	log.Printf("[INFO] request started local_request_id=%q endpoint=/v1/messages stream=%t backend_model=%q served_model_name=%q", localRequestID, req.Stream, backendModel, responseModel)
 
 	ctx := r.Context()
-	completion, err := h.manager.Chat(ctx, backendModel, r.Header, sdkReq)
+	completion, err := h.manager.Chat(ctx, backendModel, headers, sdkReq)
 	if err != nil {
 		log.Printf("[WARN] request failed local_request_id=%q request_id=%s phase=manager_chat duration_ms=%d error=%v", localRequestID, sdk.RequestIDFromError(err), time.Since(requestStartedAt).Milliseconds(), err)
 		writeSDKError(w, err, requestID)
@@ -913,13 +923,13 @@ func hasJSONValue(raw json.RawMessage) bool {
 }
 
 // parsedContentBlock is a typed view of an Anthropic content block. The
-// proxy supports text on every message role, tool_use only on assistant,
-// and tool_result only on user. Other block types (image, etc.) are
-// rejected upstream of this struct.
+// proxy preserves text and inline images, with tool_use only on assistant
+// and tool_result only on user. System messages remain text-only.
 type parsedContentBlock struct {
 	BlockType string
 
-	Text string // for text blocks
+	Text     string // for text blocks
+	ImageURL string // complete Data URL, encrypted by the SDK
 
 	// tool_use (assistant emitting a function call as input context)
 	ToolID    string
@@ -927,8 +937,8 @@ type parsedContentBlock struct {
 	ToolInput json.RawMessage // raw JSON object; passed through to OpenAI as Arguments string
 
 	// tool_result (user feeding back a tool execution result)
-	ToolUseID  string
-	ResultText string // concatenated text from content (string or text-block array)
+	ToolUseID   string
+	ResultParts []sdk.ContentPart // text and images in their original order
 }
 
 // extractText reads system-style content (string or array of text blocks)
@@ -955,8 +965,8 @@ func extractText(raw json.RawMessage, where string) (string, error) {
 
 // parseContentBlocks accepts an Anthropic content field that is either a
 // JSON string or a JSON array of content blocks. String form is normalized
-// into a single text block. The image block type is rejected; tool_use and
-// tool_result are returned typed (role validation happens at caller).
+// into a single text block. Images, tool_use and tool_result are returned
+// typed; role validation happens at the caller.
 func parseContentBlocks(raw json.RawMessage, where string) ([]parsedContentBlock, error) {
 	var asString string
 	if err := json.Unmarshal(raw, &asString); err == nil {
@@ -987,6 +997,12 @@ func parseContentBlocks(raw json.RawMessage, where string) ([]parsedContentBlock
 				return nil, fmt.Errorf("%s[%d] missing text field", where, j)
 			}
 			out = append(out, parsedContentBlock{BlockType: "text", Text: text})
+		case "image":
+			dataURL, err := parseImageSource(b["source"], fmt.Sprintf("%s[%d].source", where, j))
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, parsedContentBlock{BlockType: "image", ImageURL: dataURL})
 		case "tool_use":
 			pb := parsedContentBlock{BlockType: "tool_use"}
 			if err := json.Unmarshal(b["id"], &pb.ToolID); err != nil {
@@ -1006,11 +1022,11 @@ func parseContentBlocks(raw json.RawMessage, where string) ([]parsedContentBlock
 			if err := json.Unmarshal(b["tool_use_id"], &pb.ToolUseID); err != nil {
 				return nil, fmt.Errorf("%s[%d] tool_result missing tool_use_id", where, j)
 			}
-			text, err := extractToolResultContent(b["content"], fmt.Sprintf("%s[%d].content", where, j))
+			parts, err := extractToolResultContent(b["content"], fmt.Sprintf("%s[%d].content", where, j))
 			if err != nil {
 				return nil, err
 			}
-			pb.ResultText = text
+			pb.ResultParts = parts
 			out = append(out, pb)
 		case "document":
 			// Anthropic "document" content blocks are the carrier for the
@@ -1037,38 +1053,78 @@ func parseContentBlocks(raw json.RawMessage, where string) ([]parsedContentBlock
 	return out, nil
 }
 
-// extractToolResultContent normalizes the tool_result.content field, which
-// per the Anthropic spec may be a plain string or an array containing text
-// blocks. Image-typed blocks inside tool_result are rejected (no vision on
-// this CMaaS path).
-func extractToolResultContent(raw json.RawMessage, where string) (string, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return "", nil
+// parseImageSource converts an inline Anthropic image to the SDK's Data URL.
+// Image MIME and Base64 are validated here; supported formats remain a server policy.
+func parseImageSource(raw json.RawMessage, where string) (string, error) {
+	var source struct {
+		Type      string `json:"type"`
+		MediaType string `json:"media_type"`
+		Data      string `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &source); err != nil {
+		return "", fmt.Errorf("%s must be an image source object", where)
+	}
+	if source.Type != "base64" {
+		return "", fmt.Errorf("%s.type must be base64; URL and file sources are not supported", where)
+	}
+	dataURL := "data:" + source.MediaType + ";base64," + source.Data
+	if _, _, err := utils.DecodeImageDataURL(dataURL); err != nil {
+		return "", fmt.Errorf("%s: %w", where, err)
+	}
+	return dataURL, nil
+}
+
+// extractToolResultContent preserves text and inline images from a tool result.
+func extractToolResultContent(raw json.RawMessage, where string) ([]sdk.ContentPart, error) {
+	if !hasJSONValue(raw) {
+		return nil, nil
 	}
 	var asString string
 	if err := json.Unmarshal(raw, &asString); err == nil {
-		return asString, nil
+		return []sdk.ContentPart{{Type: "text", Text: asString}}, nil
 	}
 	var rawBlocks []map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &rawBlocks); err != nil {
-		return "", fmt.Errorf("%s must be a string or an array of content blocks", where)
+		return nil, fmt.Errorf("%s must be a string or an array of content blocks", where)
 	}
-	var sb strings.Builder
+	parts := make([]sdk.ContentPart, 0, len(rawBlocks))
 	for j, b := range rawBlocks {
 		var btype string
 		if err := json.Unmarshal(b["type"], &btype); err != nil {
-			return "", fmt.Errorf("%s[%d] missing block type", where, j)
+			return nil, fmt.Errorf("%s[%d] missing block type", where, j)
 		}
-		if btype != "text" {
-			return "", fmt.Errorf("%s[%d] type %q is not supported in tool_result.content", where, j, btype)
+		switch btype {
+		case "text":
+			var text string
+			if err := json.Unmarshal(b["text"], &text); err != nil {
+				return nil, fmt.Errorf("%s[%d] missing text field", where, j)
+			}
+			parts = append(parts, sdk.ContentPart{Type: "text", Text: text})
+		case "image":
+			dataURL, err := parseImageSource(b["source"], fmt.Sprintf("%s[%d].source", where, j))
+			if err != nil {
+				return nil, err
+			}
+			parts = append(parts, sdk.ContentPart{Type: "image_url", ImageURL: &sdk.ImageURL{URL: dataURL}})
+		default:
+			return nil, fmt.Errorf("%s[%d] type %q is not supported in tool_result.content", where, j, btype)
 		}
-		var text string
-		if err := json.Unmarshal(b["text"], &text); err != nil {
-			return "", fmt.Errorf("%s[%d] missing text field", where, j)
-		}
-		sb.WriteString(text)
 	}
-	return sb.String(), nil
+	return parts, nil
+}
+
+// setMessageContent keeps text-only messages in their existing string form.
+// Messages containing images retain all content parts in input order.
+func setMessageContent(message *sdk.Message, parts []sdk.ContentPart) {
+	var text strings.Builder
+	for _, part := range parts {
+		if part.Type == "image_url" {
+			message.ContentParts = parts
+			return
+		}
+		text.WriteString(part.Text)
+	}
+	message.Content = text.String()
 }
 
 // extractDocumentText reads an Anthropic "document" content block and returns
@@ -1114,11 +1170,18 @@ func extractDocumentText(block map[string]json.RawMessage, where string) (string
 			return "", fmt.Errorf("%s document.source.text missing data field", where)
 		}
 	case "content":
-		contentText, err := extractToolResultContent(src["content"], fmt.Sprintf("%s.document.source.content", where))
+		parts, err := extractToolResultContent(src["content"], fmt.Sprintf("%s.document.source.content", where))
 		if err != nil {
 			return "", err
 		}
-		text = contentText
+		var contentText strings.Builder
+		for _, part := range parts {
+			if part.Type != "text" {
+				return "", fmt.Errorf("%s.document.source.content supports only text blocks", where)
+			}
+			contentText.WriteString(part.Text)
+		}
+		text = contentText.String()
 	case "base64", "url":
 		return "", fmt.Errorf("%s document.source type %q is not supported (PDF documents require text extraction unavailable in the proxy)", where, srcType)
 	default:
@@ -1141,7 +1204,7 @@ func extractDocumentText(block map[string]json.RawMessage, where string) (string
 // One Anthropic message can produce multiple sdk.Messages because Anthropic
 // embeds tool_result blocks inside `user` messages, whereas OpenAI / the
 // CMaaS protocol require a dedicated `role: "tool"` message per tool
-// invocation. Order is preserved by flushing any pending text immediately
+// invocation. Order is preserved by flushing any pending text and images immediately
 // before each tool_result expansion.
 func buildSDKMessages(system json.RawMessage, in []anthropicMessage) ([]sdk.Message, error) {
 	out := make([]sdk.Message, 0, len(in)+1)
@@ -1190,7 +1253,7 @@ func buildSDKMessages(system json.RawMessage, in []anthropicMessage) ([]sdk.Mess
 			return nil, err
 		}
 
-		var pendingText strings.Builder
+		var pendingParts []sdk.ContentPart
 		var pendingToolCalls []sdk.ToolCall
 		pendingSeen := false
 
@@ -1198,12 +1261,10 @@ func buildSDKMessages(system json.RawMessage, in []anthropicMessage) ([]sdk.Mess
 			if !pendingSeen {
 				return
 			}
-			out = append(out, sdk.Message{
-				Role:      m.Role,
-				Content:   pendingText.String(),
-				ToolCalls: pendingToolCalls,
-			})
-			pendingText.Reset()
+			message := sdk.Message{Role: m.Role, ToolCalls: pendingToolCalls}
+			setMessageContent(&message, pendingParts)
+			out = append(out, message)
+			pendingParts = nil
 			pendingToolCalls = nil
 			pendingSeen = false
 		}
@@ -1214,7 +1275,10 @@ func buildSDKMessages(system json.RawMessage, in []anthropicMessage) ([]sdk.Mess
 				// A document block carries text extracted from its source (see
 				// extractDocumentText); it feeds the conversation like a text
 				// block. The citations config on it is a no-op at this layer.
-				pendingText.WriteString(b.Text)
+				pendingParts = append(pendingParts, sdk.ContentPart{Type: "text", Text: b.Text})
+				pendingSeen = true
+			case "image":
+				pendingParts = append(pendingParts, sdk.ContentPart{Type: "image_url", ImageURL: &sdk.ImageURL{URL: b.ImageURL}})
 				pendingSeen = true
 			case "tool_use":
 				if m.Role != "assistant" {
@@ -1234,11 +1298,9 @@ func buildSDKMessages(system json.RawMessage, in []anthropicMessage) ([]sdk.Mess
 					return nil, fmt.Errorf("messages[%d].content[%d] tool_result is only valid in user messages", i, j)
 				}
 				flushPending()
-				out = append(out, sdk.Message{
-					Role:       "tool",
-					ToolCallID: b.ToolUseID,
-					Content:    b.ResultText,
-				})
+				message := sdk.Message{Role: "tool", ToolCallID: b.ToolUseID}
+				setMessageContent(&message, b.ResultParts)
+				out = append(out, message)
 			}
 		}
 		flushPending()
@@ -1668,6 +1730,42 @@ func parseModelNames(value string) ([]string, error) {
 	return models, nil
 }
 
+// requestAPIKeyHeaders adapts Anthropic API keys to Manager's Bearer contract.
+// Reject ambiguous credentials rather than choosing an authentication identity.
+func requestAPIKeyHeaders(headers http.Header) (http.Header, error) {
+	var apiKeys []string
+	var hasAPIKey, hasAuthorization bool
+	for name, values := range headers {
+		switch {
+		case strings.EqualFold(name, "X-Api-Key"):
+			hasAPIKey = true
+			apiKeys = append(apiKeys, values...)
+		case strings.EqualFold(name, "Authorization"):
+			hasAuthorization = true
+		}
+	}
+	if !hasAPIKey {
+		return headers, nil
+	}
+	if hasAuthorization || len(apiKeys) != 1 || strings.Trim(apiKeys[0], " \t") != apiKeys[0] {
+		return nil, &sdk.APIError{
+			StatusCode: http.StatusUnauthorized,
+			Code:       "invalid_api_key",
+			Message:    "use one x-api-key or Authorization: Bearer <API_KEY> header, not both",
+		}
+	}
+	// Preserve affinity headers without mutating the caller's request. Manager
+	// validates the resulting Bearer token and forwards only its credential.
+	normalized := headers.Clone()
+	for name := range normalized {
+		if strings.EqualFold(name, "X-Api-Key") {
+			delete(normalized, name)
+		}
+	}
+	normalized.Set("Authorization", "Bearer "+apiKeys[0])
+	return normalized, nil
+}
+
 func main() {
 	endpoint := flag.String("endpoint", "", "Model Studio gateway endpoint (required)")
 	var models []string
@@ -1683,6 +1781,7 @@ func main() {
 	})
 	servedModelName := flag.String("served-model-name", "", "Deprecated: removed in v0.4.0. Legacy alias for exactly one --model; other request model IDs pass through unchanged.")
 	listen := flag.String("listen", "127.0.0.1:8080", "HTTP listen address (use a non-loopback address explicitly for remote access)")
+	apiKeyPassthrough := flag.Bool("api-key-passthrough", false, "Require each inference request's x-api-key or Authorization Bearer API key for gateway authentication; ignore DASHSCOPE_API_KEY")
 	sessionsPerModel := flag.Int("sessions-per-model", 8192, "Maximum cached sessions per model (LRU eviction)")
 	sessionTTL := flag.Duration("session-ttl", 480*time.Second, "Idle session TTL")
 	flag.Int("workers", 0, "Deprecated: ignored; removed in v0.4.0. Session management is automatic.")
@@ -1718,8 +1817,11 @@ func main() {
 	})
 
 	apiKey := os.Getenv("DASHSCOPE_API_KEY")
-	if apiKey == "" {
-		log.Fatal("DASHSCOPE_API_KEY environment variable is required")
+	if apiKey == "" && !*apiKeyPassthrough {
+		log.Fatal("missing API key: set DASHSCOPE_API_KEY or enable --api-key-passthrough")
+	}
+	if apiKey != "" && *apiKeyPassthrough {
+		log.Print("[WARN] --api-key-passthrough ignores DASHSCOPE_API_KEY; no fixed-key fallback")
 	}
 	if debugEnabled {
 		log.Printf("[SECURITY][WARN] %s is enabled; plaintext requests and responses may be written to logs", debugEnv)
@@ -1743,8 +1845,9 @@ func main() {
 			NoPromptInTransparencyReport: *noPromptInTransparencyReport,
 			AllowAttestationFallback:     allowAttestationFallback,
 		},
-		SessionsPerModel: *sessionsPerModel,
-		SessionTTL:       *sessionTTL,
+		APIKeyPassthrough: *apiKeyPassthrough,
+		SessionsPerModel:  *sessionsPerModel,
+		SessionTTL:        *sessionTTL,
 	})
 	if err != nil {
 		log.Fatalf("Failed to create session manager: %v", err)
@@ -1752,9 +1855,10 @@ func main() {
 	defer mgr.Close()
 
 	h := &handler{
-		manager:         mgr,
-		models:          models,
-		servedModelName: *servedModelName,
+		manager:           mgr,
+		apiKeyPassthrough: *apiKeyPassthrough,
+		models:            models,
+		servedModelName:   *servedModelName,
 	}
 	if *maxConcurrency > 0 {
 		h.inferenceSlots = make(chan struct{}, *maxConcurrency)
@@ -1774,7 +1878,11 @@ func main() {
 	log.Printf("  GET  /v1/models (deprecated; removed in v0.4.0; static configured list only)")
 	log.Printf("")
 	log.Printf("Example (Anthropic Python SDK):")
-	log.Printf("  client = anthropic.Anthropic(base_url=\"http://%s\", api_key=\"ignored\")", *listen)
+	exampleAPIKey := "ignored"
+	if *apiKeyPassthrough {
+		exampleAPIKey = "<Model Studio API key>"
+	}
+	log.Printf("  client = anthropic.Anthropic(base_url=\"http://%s\", api_key=\"%s\")", *listen, exampleAPIKey)
 	log.Printf("  client.messages.create(model=\"<real-cmaas-model-id>\", max_tokens=64,")
 	log.Printf("      messages=[{\"role\":\"user\",\"content\":\"hello\"}])")
 	log.Printf("")

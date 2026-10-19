@@ -1,0 +1,143 @@
+package responseapi
+
+import (
+	"encoding/json"
+	"time"
+
+	"github.com/dashscope/dashscope-confidential-maas/sdk"
+)
+
+func finishReasonToStatus(finishReason string) string {
+	switch finishReason {
+	case "length", "max_tokens":
+		return "incomplete"
+	}
+	return "completed"
+}
+
+// incompleteDetails follows the engine finish reason, not the usage count:
+// a successful stop can coincide with the requested token budget.
+func incompleteDetails(finishReason string) *ResponsesIncompleteDetails {
+	if finishReasonToStatus(finishReason) == "incomplete" {
+		return &ResponsesIncompleteDetails{Reason: "max_output_tokens"}
+	}
+	return nil
+}
+
+// reasoningOutputItem builds a completed reasoning output item carrying the
+// reasoning text in summary so clients can replay it in subsequent input.
+func reasoningOutputItem(id, text string) ResponsesOutputItem {
+	return ResponsesOutputItem{
+		Type:    "reasoning",
+		ID:      id,
+		Status:  "completed",
+		Summary: []ResponsesContentPart{{Type: "summary_text", Text: text}},
+	}
+}
+
+// ResponseFromCompletion builds a Responses result with normalized token logprobs.
+func ResponseFromCompletion(completion *sdk.ChatCompletion, id, model string, req *ResponsesRequest, tokenLogprobs []interface{}) ResponsesResponse {
+	tc := NewToolContextFromRequest(req)
+	output := []ResponsesOutputItem{}
+	outputText := ""
+
+	reasoning := completion.ReasoningContent
+	if reasoning == "" {
+		reasoning = completion.Reasoning
+	}
+	if reasoning != "" {
+		output = append(output, reasoningOutputItem(id+"_rs_0", reasoning))
+	}
+
+	if completion.Content != "" {
+		outputText = completion.Content
+		output = append(output, ResponsesOutputItem{
+			Type:   "message",
+			ID:     id + "_msg_0",
+			Status: "completed",
+			Role:   "assistant",
+			Content: []ResponsesOutputContent{{
+				Type:        "output_text",
+				Text:        completion.Content,
+				Annotations: []interface{}{},
+				Logprobs:    tokenLogprobs,
+			}},
+		})
+	}
+
+	for i, call := range completion.ToolCalls {
+		if req != nil && (req.ToolChoice.Str == "none" || (req.ParallelToolCalls != nil && !*req.ParallelToolCalls && i > 0)) {
+			break
+		}
+		if !validSearchArguments(call.Function.Name, call.Function.Arguments, tc) {
+			return ResponsesResponse{ID: id, Object: "response", CreatedAt: time.Now().Unix(), Model: model, Status: "failed", Output: output, Error: &ResponsesError{Type: "api_error", Code: "invalid_tool_arguments", Message: "tool_search arguments must be a JSON object"}}
+		}
+		output = append(output, toResponseToolCall(
+			call.ID,
+			call.Function.Name,
+			call.Function.Arguments,
+			tc,
+			"completed",
+		))
+	}
+
+	status := finishReasonToStatus(completion.FinishReason)
+	details := incompleteDetails(completion.FinishReason)
+	if details != nil {
+		status = "incomplete"
+	}
+
+	result := ResponsesResponse{
+		ID:                id,
+		Object:            "response",
+		CreatedAt:         time.Now().Unix(),
+		Model:             model,
+		Status:            status,
+		Output:            output,
+		Usage:             UsageFromSDK(&completion.Usage),
+		IncompleteDetails: details,
+	}
+	if req != nil {
+		result.Reasoning = req.Reasoning
+		result.MaxOutputTokens = req.MaxOutputTokens
+	}
+	if outputText != "" {
+		result.OutputText = outputText
+	}
+	return result
+}
+
+// UsageFromSDK converts Chat token counts and preserves zero-valued usage.
+func UsageFromSDK(u *sdk.TokenUsage) *ResponsesUsage {
+	if u == nil {
+		return nil
+	}
+	var outputDetails map[string]interface{}
+	if len(u.CompletionTokensDetails) > 0 || u.ReasoningTokens != nil {
+		outputDetails = make(map[string]interface{}, len(u.CompletionTokensDetails)+1)
+		for k, v := range u.CompletionTokensDetails {
+			outputDetails[k] = v
+		}
+		if u.ReasoningTokens != nil {
+			if _, ok := outputDetails["reasoning_tokens"]; !ok {
+				outputDetails["reasoning_tokens"] = *u.ReasoningTokens
+			}
+		}
+	}
+	return &ResponsesUsage{
+		InputTokens:         u.PromptTokens,
+		OutputTokens:        u.CompletionTokens,
+		TotalTokens:         u.TotalTokens,
+		InputTokensDetails:  u.PromptTokensDetails,
+		OutputTokensDetails: outputDetails,
+	}
+}
+
+func validSearchArguments(name, args string, tc *ToolContext) bool {
+	spec, ok := tc.Lookup(name)
+	if !ok || spec.kind != toolKindToolSearch {
+		return true
+	}
+	var object map[string]interface{}
+	return json.Unmarshal([]byte(args), &object) == nil && object != nil
+}

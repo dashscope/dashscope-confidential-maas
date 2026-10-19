@@ -16,9 +16,16 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
-	"github.com/dashscope/dashscope-confidential-maas/internal/json"
+	"slices"
+	"strconv"
 	"strings"
+
+	"github.com/dashscope/dashscope-confidential-maas/cmd/openai-proxy/internal/responseapi"
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
+	"github.com/dashscope/dashscope-confidential-maas/pkg/utils"
+	"github.com/dashscope/dashscope-confidential-maas/sdk"
 )
 
 type requestFieldError struct {
@@ -197,6 +204,22 @@ func validateChatRequestSemantics(req *openAIChatRequest) error {
 		if !isValidChatRole(msg.Role) {
 			return &requestFieldError{Field: "messages.role", Message: fmt.Sprintf("messages[%d].role must be one of ['system', 'assistant', 'user', 'tool', 'function']", i)}
 		}
+		for j, part := range msg.ContentParts {
+			if (part.Type == "text" && part.ImageURL != nil) || (part.Type == "image_url" && part.Text != "") {
+				field := fmt.Sprintf("messages[%d].content[%d]", i, j)
+				return &requestFieldError{Field: field, Message: field + ": text and image_url must be in separate content parts"}
+			}
+			if part.Type != "image_url" {
+				continue
+			}
+			field := fmt.Sprintf("messages[%d].content[%d].image_url.url", i, j)
+			if part.ImageURL == nil {
+				return &requestFieldError{Field: field, Message: field + " is required"}
+			}
+			if _, _, err := utils.ParseImageDataURL(part.ImageURL.URL); err != nil {
+				return &requestFieldError{Field: field, Message: fmt.Sprintf("%s: %v", field, err)}
+			}
+		}
 	}
 	if req.N != nil && *req.N <= 0 {
 		return &requestFieldError{Field: "n", Message: "n must be a positive integer", Code: "integer_below_min_value"}
@@ -256,6 +279,339 @@ func validateChatRequestSemantics(req *openAIChatRequest) error {
 		}
 	}
 	return nil
+}
+
+// validateResponsesRequestSemantics validates supported Responses fields.
+// rawBody distinguishes a missing input from a Chat messages field.
+func validateResponsesRequestSemantics(req *responseapi.ResponsesRequest, rawBody []byte) *requestFieldError {
+	// Background execution is unsupported; an explicit false is accepted.
+	if req.Background != nil && *req.Background {
+		return &requestFieldError{
+			Field:   "background",
+			Message: "Currently not support background.",
+		}
+	}
+	// Reject persisted-state references; store=false is accepted.
+	if req.PreviousResponseID != "" {
+		return &requestFieldError{
+			Field:   "previous_response_id",
+			Message: "Currently not support previous_response_id.",
+		}
+	}
+	if req.Store != nil && *req.Store {
+		return &requestFieldError{
+			Field:   "store",
+			Message: "Currently not support store.",
+		}
+	}
+	if conv := bytes.TrimSpace(req.Conversation); len(conv) > 0 && string(conv) != "null" && string(conv) != `""` {
+		return &requestFieldError{
+			Field:   "conversation",
+			Message: "Currently not support conversation.",
+		}
+	}
+	if choice := req.ToolChoice.Obj; choice != nil && choice.Type == "web_search" {
+		return &requestFieldError{Field: "tool_choice", Message: "tool_choice cannot select web_search because server-side web search is not supported"}
+	}
+	if choice := req.ToolChoice.Obj; choice != nil {
+		var choices []responseapi.ResponsesToolChoiceObj
+		switch choice.Type {
+		case "allowed_tools":
+			if (choice.Mode != "auto" && choice.Mode != "required") || len(choice.Tools) == 0 {
+				return &requestFieldError{Field: "tool_choice", Message: "allowed_tools requires mode auto or required and a non-empty tools list"}
+			}
+			choices = choice.Tools
+		case "function", "custom", "tool_search":
+			choices = []responseapi.ResponsesToolChoiceObj{*choice}
+		}
+		if len(choices) > 0 {
+			tc := responseapi.NewToolContextFromRequest(req)
+			for _, selected := range choices {
+				if selected.Type != "function" && selected.Type != "custom" && selected.Type != "tool_search" {
+					return &requestFieldError{Field: "tool_choice", Message: "allowed_tools must select supported client tools"}
+				}
+				name, mapped := tc.ChatNameForToolChoice(&selected)
+				found := false
+				for _, tool := range tc.Tools() {
+					found = found || (mapped && tool.Function.Name == name)
+				}
+				if !found {
+					if choice.Type == "allowed_tools" {
+						return &requestFieldError{Field: "tool_choice", Message: "allowed_tools references a tool not present in tools"}
+					}
+					return &requestFieldError{Field: "tool_choice", Message: fmt.Sprintf("tool_choice references function %q not present in tools", name)}
+				}
+			}
+		}
+	}
+	if fieldErr := validateResponsesTools(req); fieldErr != nil {
+		return fieldErr
+	}
+	// Validate content parts before checking for empty input to preserve specific errors.
+	if fieldErr := validateResponsesInputContentTypes(req); fieldErr != nil {
+		return fieldErr
+	}
+	if responsesInputIsEmpty(req) {
+		if len(bytes.TrimSpace(req.Input.Raw)) == 0 {
+			// Report the expected field for a Chat request sent to this endpoint.
+			if bodyHasMessagesField(rawBody) {
+				return &requestFieldError{
+					Field:   "input",
+					Message: "Expects 'input' instead of 'messages'",
+				}
+			}
+			return &requestFieldError{
+				Field:   "input",
+				Message: "Missing required parameter: 'input'",
+			}
+		}
+		if req.Input.HasItems() && len(req.Input.Items) == 0 {
+			return &requestFieldError{
+				Field:   "input",
+				Message: "Role must be in [system/user/assistant/developer/tool]",
+			}
+		}
+		return &requestFieldError{
+			Field:   "input",
+			Message: "Invalid 'input': input is required and must not be empty.",
+		}
+	}
+	if req.Reasoning != nil && req.Reasoning.Effort != "" && !isValidReasoningEffort(req.Reasoning.Effort) {
+		return &requestFieldError{
+			Field:   "reasoning.effort",
+			Message: fmt.Sprintf("Invalid 'reasoning.effort': %s. Supported values are: ('none','minimal','low','medium','high','xhigh','max').", req.Reasoning.Effort),
+		}
+	}
+	if req.TopP != nil && (*req.TopP <= 0 || *req.TopP > 1) {
+		v := strconv.FormatFloat(*req.TopP, 'f', -1, 64)
+		return &requestFieldError{
+			Field:   "top_p",
+			Message: fmt.Sprintf("Invalid 'top_p': %s. Expected a value between (0,1], but got %s instead.", v, v),
+		}
+	}
+	if req.Temperature != nil && (*req.Temperature < 0 || *req.Temperature >= 2) {
+		v := strconv.FormatFloat(*req.Temperature, 'f', -1, 64)
+		return &requestFieldError{
+			Field:   "temperature",
+			Message: fmt.Sprintf("Invalid 'temperature': %s. Expected a value between [0,2), but got %s instead.", v, v),
+		}
+	}
+	if req.MaxOutputTokens != nil && *req.MaxOutputTokens < 16 {
+		v := strconv.Itoa(*req.MaxOutputTokens)
+		return &requestFieldError{
+			Field:   "max_output_tokens",
+			Message: fmt.Sprintf("Invalid 'max_output_tokens': %s. Expected a value >= 16, but got %s instead.", v, v),
+		}
+	}
+	if req.ThinkingBudget != nil && *req.ThinkingBudget < 0 {
+		v := strconv.Itoa(*req.ThinkingBudget)
+		return &requestFieldError{
+			Field:   "thinking_budget",
+			Message: fmt.Sprintf("Invalid 'thinking_budget': %s. Expected a value >= 0, but got %s instead.", v, v),
+		}
+	}
+	if req.TopLogprobs != nil && (*req.TopLogprobs < 0 || *req.TopLogprobs > 5) {
+		v := strconv.Itoa(*req.TopLogprobs)
+		return &requestFieldError{
+			Field:   "top_logprobs",
+			Message: fmt.Sprintf("Invalid 'top_logprobs': %s. Expected an integer in range [0, 5].", v),
+		}
+	}
+
+	return nil
+}
+
+// prepareResponsesChatRequest applies the existing Chat message rules after
+// translating Responses fields. Numeric ranges remain endpoint-specific.
+func prepareResponsesChatRequest(req *responseapi.ResponsesRequest, converted *sdk.ChatCompletionRequest) *requestFieldError {
+	messages := make([]openAIMessage, 0, len(converted.Messages))
+	for _, msg := range converted.Messages {
+		message := openAIMessage{Role: msg.Role, Content: msg.Content, ReasoningContent: msg.ReasoningContent, ToolCallID: msg.ToolCallID}
+		for _, part := range msg.ContentParts {
+			message.ContentParts = append(message.ContentParts, openAIContentPart{Type: part.Type, Text: part.Text, ImageURL: part.ImageURL})
+		}
+		for _, call := range msg.ToolCalls {
+			message.ToolCalls = append(message.ToolCalls, openAIToolCall{ID: call.ID, Type: call.Type, Function: call.Function})
+		}
+		messages = append(messages, message)
+	}
+	fieldError := func(err error) *requestFieldError {
+		var fieldErr *requestFieldError
+		if !errors.As(err, &fieldErr) {
+			fieldErr = &requestFieldError{Message: err.Error()}
+		}
+		replacer := strings.NewReplacer("response_format", "text.format", "messages", "input")
+		return &requestFieldError{Field: replacer.Replace(fieldErr.Field), Message: replacer.Replace(fieldErr.Message), Code: fieldErr.Code}
+	}
+	if err := validateChatRequestSemantics(&openAIChatRequest{
+		Model: req.Model, Messages: messages, ThinkingBudget: req.ThinkingBudget, ResponseFormat: converted.ResponseFormat,
+	}); err != nil {
+		return fieldError(err)
+	}
+	for i, message := range messages {
+		for j, call := range message.ToolCalls {
+			if strings.TrimSpace(call.Function.Name) == "" {
+				return &requestFieldError{Field: "input.name", Message: fmt.Sprintf("input[%d].tool_calls[%d].function.name must be a non-empty string", i, j)}
+			}
+		}
+	}
+	if len(converted.ToolChoice) > 0 {
+		if err := validateToolChoice(converted.ToolChoice, converted.Tools); err != nil {
+			return fieldError(err)
+		}
+	}
+	if bytes.Equal(bytes.TrimSpace(converted.ToolChoice), []byte(`"required"`)) && len(converted.Tools) == 0 {
+		return &requestFieldError{Field: "tool_choice", Message: "tool_choice 'required' requires at least one supported client tool after conversion"}
+	}
+	normalized, err := normalizeSystemMessages(messages)
+	if err != nil {
+		return fieldError(err)
+	}
+	converted.Messages = convertOpenAIMessagesToSDK(normalized)
+	return nil
+}
+
+// responsesRoleContentTypes restricts content types for the listed roles.
+var responsesRoleContentTypes = map[string][]string{
+	"user":      {"input_text", "input_image"},
+	"developer": {"input_text"},
+	"system":    {"input_text"},
+	"assistant": {"input_text", "output_text"},
+}
+
+// unsupportedResponsesBuiltinTools lists explicitly rejected built-in tools.
+// Other unrecognized declarations, including web_search, are ignored by the converter.
+var unsupportedResponsesBuiltinTools = map[string]bool{
+	"web_extractor":    true,
+	"code_interpreter": true,
+	"file_search":      true,
+	"web_search_image": true,
+	"image_search":     true,
+	"mcp":              true,
+}
+
+// validateResponsesTools checks supported declarations before conversion.
+func validateResponsesTools(req *responseapi.ResponsesRequest) *requestFieldError {
+	tools := append([]responseapi.ResponsesTool(nil), req.Tools...)
+	for _, item := range req.Input.Items {
+		if item.Type == "tool_search_output" && item.Execution == "client" {
+			tools = append(tools, item.Tools...)
+		}
+	}
+	for i := 0; i < len(tools); i++ {
+		tool := tools[i]
+		if strings.TrimSpace(tool.Type) == "" {
+			return &requestFieldError{Field: "tools.type", Message: "each tool must have a non-empty type"}
+		}
+		if unsupportedResponsesBuiltinTools[tool.Type] {
+			return &requestFieldError{Field: "tools.type", Message: fmt.Sprintf("Currently not support %s.", tool.Type)}
+		}
+		if tool.Type == "function" || tool.Type == "custom" || tool.Type == "namespace" {
+			name := tool.Name
+			if tool.Function != nil && tool.Function.Name != "" {
+				name = tool.Function.Name
+			}
+			if strings.TrimSpace(name) == "" {
+				return &requestFieldError{Field: "tools.name", Message: "each tool must have a non-empty name"}
+			}
+		}
+		if tool.Type == "namespace" {
+			children := tool.Tools
+			if children == nil {
+				children = tool.Children
+			}
+			tools = append(tools, children...)
+		}
+	}
+	return nil
+}
+
+// validateResponsesInputContentTypes checks typed message parts against role limits.
+func validateResponsesInputContentTypes(req *responseapi.ResponsesRequest) *requestFieldError {
+	if !req.Input.HasItems() {
+		return nil
+	}
+	for i := range req.Input.Items {
+		item := &req.Input.Items[i]
+		parts := item.Content
+		if item.Type == "function_call_output" || item.Type == "custom_tool_call_output" {
+			parts = item.Output.Parts
+		} else if item.Type != "" && item.Type != "message" {
+			continue
+		}
+		allowed, roleRestricted := responsesRoleContentTypes[item.Role]
+		for _, part := range parts {
+			// Reject files because their payload cannot be forwarded.
+			if part.Type == "input_file" {
+				return &requestFieldError{
+					Field:   "input.content.type",
+					Message: "Currently not support input_file.",
+				}
+			}
+			if !roleRestricted || part.Type == "" || slices.Contains(allowed, part.Type) {
+				continue
+			}
+			return &requestFieldError{
+				Field:   "input.content.type",
+				Message: fmt.Sprintf("Invalid content type: %s. Supported types for %s role are: %s.", part.Type, item.Role, singleQuotedList(allowed)),
+			}
+		}
+	}
+	return nil
+}
+
+// bodyHasMessagesField checks for a top-level Chat messages field.
+func bodyHasMessagesField(rawBody []byte) bool {
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(rawBody, &probe); err != nil {
+		return false
+	}
+	_, ok := probe["messages"]
+	return ok
+}
+
+func singleQuotedList(values []string) string {
+	quoted := make([]string, len(values))
+	for i, v := range values {
+		quoted[i] = "'" + v + "'"
+	}
+	return strings.Join(quoted, ", ")
+}
+
+// isValidReasoningEffort checks the supported wire values.
+func isValidReasoningEffort(effort string) bool {
+	switch effort {
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+		return true
+	}
+	return false
+}
+
+// responsesInputIsEmpty requires input beyond instructions.
+// Tool items count as input; messages require non-empty text or an image.
+func responsesInputIsEmpty(req *responseapi.ResponsesRequest) bool {
+	if req.Input.IsString() {
+		return req.Input.StringVal == nil || strings.TrimSpace(*req.Input.StringVal) == ""
+	}
+	if req.Input.HasItems() {
+		for i := range req.Input.Items {
+			item := &req.Input.Items[i]
+			if item.Type != "" && item.Type != "message" {
+				return false
+			}
+			for _, part := range item.Content {
+				if strings.TrimSpace(part.Text) != "" || part.ImageURL != "" {
+					return false
+				}
+				// Leave unsupported typed parts to content validation, not the empty-input check.
+				if part.Type != "" && part.Type != "input_text" {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return true
 }
 
 func effectiveMaxOutputTokens(req *openAIChatRequest) (string, *int) {

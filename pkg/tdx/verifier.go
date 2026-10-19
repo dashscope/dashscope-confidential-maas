@@ -30,6 +30,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/dashscope/dashscope-confidential-maas/pkg/utils"
 )
 
 const debugEnv = "CMAAS_DEBUG"
@@ -70,6 +72,30 @@ func NewQuoteVerifier(pccsURL string) *QuoteVerifier {
 	return &QuoteVerifier{
 		collateralProvider: shared.(*CollateralProvider),
 	}
+}
+
+// NewQuoteVerifierWithProxy shares collateral only between verifiers with the
+// same PCCS URL and proxy configuration, including proxy credentials.
+// An empty proxyURL uses NewQuoteVerifier and its shared default provider.
+func NewQuoteVerifierWithProxy(pccsURL, proxyURL string) (*QuoteVerifier, error) {
+	if proxyURL == "" {
+		return NewQuoteVerifier(pccsURL), nil
+	}
+	providerURL := resolvePCCSURL(pccsURL)
+	key := struct{ pccsURL, proxyURL string }{providerURL, proxyURL}
+	shared, exists := sharedCollateralProviders.Load(key)
+	if !exists {
+		httpClient, err := utils.NewHTTPClientWithProxy(proxyURL, 30*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		provider := NewCollateralProvider(providerURL)
+		provider.httpClient = httpClient
+		shared, _ = sharedCollateralProviders.LoadOrStore(key, provider)
+	}
+	return &QuoteVerifier{
+		collateralProvider: shared.(*CollateralProvider),
+	}, nil
 }
 
 // VerifyQuote verifies a TDX quote and returns the verification result

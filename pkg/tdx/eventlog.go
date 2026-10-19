@@ -24,6 +24,8 @@ import (
 	"strings"
 )
 
+const tdPayloadDescriptor = "td_payload\x00"
+
 // NewTDEventLogSpecIdHeader parses a TD event log spec ID header from raw bytes.
 func NewTDEventLogSpecIdHeader(data []byte) (*TDEventLogSpecIdHeader, error) {
 	if len(data) < 60 {
@@ -312,6 +314,64 @@ func ReplayEventLog(eventLogData []byte) (*[4][48]byte, error) {
 	}
 
 	return rtmrs, nil
+}
+
+// ExtractTDPayloadMeasurement returns the SHA-384 measurement of the TD payload
+// binary and its declared blob length.
+func ExtractTDPayloadMeasurement(data []byte) (string, uint64, error) {
+	eventLog, err := NewTDEventLog(data)
+	if err != nil {
+		return "", 0, fmt.Errorf("parse eventlog: %w", err)
+	}
+
+	var digest []byte
+	var blobLength uint64
+	for _, entry := range eventLog.Entries {
+		if entry.EventType != EV_EFI_PLATFORM_FIRMWARE_BLOB2 {
+			continue
+		}
+		candidateLength, matched, err := parseTDPayloadEvent(entry.Event)
+		if err != nil {
+			return "", 0, err
+		}
+		if !matched {
+			continue
+		}
+		if entry.TDRegisterIndex != 2 {
+			return "", 0, fmt.Errorf("td_payload must extend RTMR1, got register index %d", entry.TDRegisterIndex)
+		}
+		if len(entry.Digests) == 0 || len(entry.Digests[0]) != sha512.Size384 {
+			return "", 0, fmt.Errorf("td_payload has invalid SHA-384 digest")
+		}
+		if digest != nil {
+			if !bytes.Equal(digest, entry.Digests[0]) || blobLength != candidateLength {
+				return "", 0, fmt.Errorf("conflicting td_payload events")
+			}
+			continue
+		}
+		digest = append([]byte(nil), entry.Digests[0]...)
+		blobLength = candidateLength
+	}
+	if digest == nil {
+		return "", 0, fmt.Errorf("td_payload event not found")
+	}
+	return fmt.Sprintf("%x", digest), blobLength, nil
+}
+
+func parseTDPayloadEvent(event []byte) (uint64, bool, error) {
+	if len(event) < 1 {
+		return 0, false, nil
+	}
+	descriptionSize := int(event[0])
+	if len(event) < 1+descriptionSize || !bytes.Equal(event[1:1+descriptionSize], []byte(tdPayloadDescriptor)) {
+		return 0, false, nil
+	}
+	const blobFieldsSize = 16
+	if len(event) != 1+descriptionSize+blobFieldsSize {
+		return 0, true, fmt.Errorf("invalid td_payload event size")
+	}
+	blobLengthOffset := 1 + descriptionSize + 8
+	return binary.LittleEndian.Uint64(event[blobLengthOffset : blobLengthOffset+8]), true, nil
 }
 
 // ExtractAAELContainerEvents returns container image measurements from

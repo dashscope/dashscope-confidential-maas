@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/dashscope/dashscope-confidential-maas/pkg/protocol"
+	"github.com/dashscope/dashscope-confidential-maas/pkg/utils"
 )
 
 const encryptedBackendErrorStatusPrefix = "cmaas_encrypted_error:v1:"
@@ -157,6 +158,9 @@ func encryptContentParts(ctx context.Context, messageIndex int, in []ContentPart
 		out[i] = part
 		switch part.Type {
 		case "text":
+			if part.ImageURL != nil {
+				return nil, &ValidationError{Message: fmt.Sprintf("messages[%d].content[%d]: text parts must not contain image_url; use separate content parts", messageIndex, i)}
+			}
 			if part.Text == "" {
 				continue
 			}
@@ -166,14 +170,16 @@ func encryptContentParts(ctx context.Context, messageIndex int, in []ContentPart
 			}
 			out[i].Text = encrypted
 		case "image_url":
+			if part.Text != "" {
+				return nil, &ValidationError{Message: fmt.Sprintf("messages[%d].content[%d]: image_url parts must not contain text; use separate content parts", messageIndex, i)}
+			}
 			if part.ImageURL == nil || part.ImageURL.URL == "" {
 				return nil, &ValidationError{Message: fmt.Sprintf("messages[%d].content[%d].image_url.url is required", messageIndex, i)}
 			}
-			normalized, err := normalizeImageURL(ctx, part.ImageURL.URL)
-			if err != nil {
+			if _, _, err := utils.DecodeImageDataURL(part.ImageURL.URL); err != nil {
 				return nil, &ValidationError{Message: fmt.Sprintf("invalid messages[%d].content[%d].image_url.url: %v", messageIndex, i, err)}
 			}
-			encrypted, err := encryptContent(normalized, sessionKey)
+			encrypted, err := encryptContent(part.ImageURL.URL, sessionKey)
 			if err != nil {
 				return nil, fmt.Errorf("failed to encrypt message %d content part %d image_url.url: %w", messageIndex, i, err)
 			}
@@ -455,7 +461,7 @@ func handleStreamMessage(ctx context.Context, resp *DashScopeMessage, sessionKey
 	if len(resp.Payload.Usage) > 0 {
 		_ = json.Unmarshal(resp.Payload.Usage, &completion.Usage)
 	}
-	completion.Usage.normalizeReasoningTokens()
+	completion.Usage.normalizeTokenDetails()
 	return true, true, nil
 }
 
@@ -489,7 +495,7 @@ func parseInferenceResponse(resp *DashScopeMessage) (InferenceOutput, TokenUsage
 	if len(resp.Payload.Usage) > 0 {
 		_ = json.Unmarshal(resp.Payload.Usage, &usage)
 	}
-	usage.normalizeReasoningTokens()
+	usage.normalizeTokenDetails()
 
 	for _, choice := range output.Choices {
 		if choice.Message == nil {

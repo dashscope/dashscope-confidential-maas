@@ -16,11 +16,14 @@ package sdk
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -47,7 +50,8 @@ const (
 )
 
 type webSocketTransport struct {
-	client *Client
+	client         *Client
+	proxyTransport *http.Transport
 
 	chatMu  sync.Mutex
 	mu      sync.Mutex
@@ -64,8 +68,8 @@ type webSocketSession struct {
 	closeOnce sync.Once
 }
 
-func newWebSocketTransport(client *Client) *webSocketTransport {
-	return &webSocketTransport{client: client}
+func newWebSocketTransport(client *Client, proxyTransport *http.Transport) *webSocketTransport {
+	return &webSocketTransport{client: client, proxyTransport: proxyTransport}
 }
 
 func (t *webSocketTransport) Chat(ctx context.Context, req *ChatCompletionRequest) (*ChatCompletion, error) {
@@ -175,7 +179,7 @@ func (t *webSocketTransport) establishSession(ctx context.Context, taskID string
 		taskID = uuid.New().String()
 	}
 
-	conn, err := dialWebSocket(ctx, t.client.endpoint, t.client.apiKey, t.client.gatewayExtraHeaders)
+	conn, err := dialWebSocket(ctx, t.client.endpoint, t.client.apiKey, t.client.gatewayExtraHeaders, t.proxyTransport)
 	if err != nil {
 		return err
 	}
@@ -553,7 +557,7 @@ func isConnectionError(err error) bool {
 	return err.Error() == websocketGatewayResponseTimeout
 }
 
-func dialWebSocket(ctx context.Context, endpoint, apiKey string, extraHeaders http.Header) (*websocket.Conn, error) {
+func dialWebSocket(ctx context.Context, endpoint, apiKey string, extraHeaders http.Header, proxyTransport *http.Transport) (*websocket.Conn, error) {
 	headers := http.Header{}
 	headers.Add("Authorization", "Bearer "+apiKey)
 	applyExtraHeaders(headers, extraHeaders)
@@ -563,11 +567,67 @@ func dialWebSocket(ctx context.Context, endpoint, apiKey string, extraHeaders ht
 		WriteBufferSize: 128 * 1024,
 	}
 
-	conn, _, err := dialer.DialContext(ctx, endpoint, headers)
+	var conn *websocket.Conn
+	var err error
+	if proxyTransport == nil {
+		conn, _, err = dialer.DialContext(ctx, endpoint, headers)
+	} else {
+		conn, err = dialWebSocketViaProxy(ctx, endpoint, headers, dialer, proxyTransport)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to dial WebSocket: %w", err)
 	}
 	return conn, nil
+}
+
+// dialWebSocketViaProxy adapts Gorilla's HTTP CONNECT support for HTTP(S) proxies.
+func dialWebSocketViaProxy(ctx context.Context, endpoint string, headers http.Header, dialer websocket.Dialer, transport *http.Transport) (*websocket.Conn, error) {
+	configuredProxy, err := transport.Proxy(&http.Request{URL: &url.URL{Scheme: "https"}})
+	if err != nil {
+		return nil, err
+	}
+	tlsConfig := transport.TLSClientConfig.Clone()
+	if tlsConfig == nil {
+		tlsConfig = &tls.Config{}
+	}
+	// Both CONNECT and WebSocket upgrade require HTTP/1.1, including over TLS.
+	tlsConfig.NextProtos = []string{"http/1.1"}
+	dialer.TLSClientConfig = tlsConfig
+	proxyURL := *configuredProxy
+	if user := proxyURL.User; user != nil {
+		// Gorilla requires an explicit password, even when it is empty.
+		password, _ := user.Password()
+		proxyURL.User = url.UserPassword(user.Username(), password)
+	}
+	proxyDial := (&net.Dialer{}).DialContext
+	if proxyURL.Scheme == "https" {
+		proxyDial = (&tls.Dialer{Config: tlsConfig}).DialContext
+		proxyURL.Scheme = "http"
+		if proxyURL.Port() == "" {
+			proxyURL.Host = net.JoinHostPort(proxyURL.Hostname(), "443")
+		}
+	}
+	dialer.Proxy = http.ProxyURL(&proxyURL)
+	var stopCancel func() bool
+	dialer.NetDialContext = func(dialCtx context.Context, network, address string) (net.Conn, error) {
+		conn, err := proxyDial(dialCtx, network, address)
+		if err == nil {
+			// Gorilla's CONNECT response read does not observe context cancellation.
+			stopCancel = context.AfterFunc(ctx, func() { _ = conn.Close() })
+		}
+		return conn, err
+	}
+	conn, _, err := dialer.DialContext(ctx, endpoint, headers)
+	if stopCancel != nil {
+		stopCancel()
+	}
+	if ctx.Err() != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return nil, ctx.Err()
+	}
+	return conn, err
 }
 
 func sendFragmented(session *webSocketSession, inferReq *DashScopeMessage, data []byte) error {

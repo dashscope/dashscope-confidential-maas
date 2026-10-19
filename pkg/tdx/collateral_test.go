@@ -20,6 +20,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -32,6 +33,71 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// TestCollateralProxyIsolation verifies independent proxy routes fetch and cache collateral separately.
+func TestCollateralProxyIsolation(t *testing.T) {
+	_, quote := loadTestQuote(t, "tdx_quote_4.dat")
+	collateral := loadTestCollateral(t, quote, true)
+	var originCount atomic.Int32
+	origin := newCollateralTestServer(collateral, &originCount)
+	defer origin.Close()
+	target, err := url.Parse(origin.URL)
+	require.NoError(t, err)
+	reverse := httputil.NewSingleHostReverseProxy(target)
+	var proxyCounts [2]atomic.Int32
+	providers := make([]*CollateralProvider, 2)
+	for index := range providers {
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "pccs.invalid", r.URL.Host)
+			proxyCounts[index].Add(1)
+			reverse.ServeHTTP(w, r)
+		}))
+		defer proxy.Close()
+		verifier, err := NewQuoteVerifierWithProxy("http://pccs.invalid", proxy.URL)
+		require.NoError(t, err)
+		providers[index] = verifier.collateralProvider.(*CollateralProvider)
+		assert.NotSame(t, NewQuoteVerifier("http://pccs.invalid").collateralProvider, providers[index])
+		providers[index].SetRetryPolicy(0, 0)
+		defer providers[index].httpClient.CloseIdleConnections()
+		same, err := NewQuoteVerifierWithProxy("http://pccs.invalid/sgx/certification/v4/", proxy.URL)
+		require.NoError(t, err)
+		assert.Same(t, providers[index], same.collateralProvider)
+		parsed, err := url.Parse(proxy.URL)
+		require.NoError(t, err)
+		parsed.User = url.UserPassword("other-user", "secret")
+		otherCredentials, err := NewQuoteVerifierWithProxy("http://pccs.invalid", parsed.String())
+		require.NoError(t, err)
+		assert.NotSame(t, providers[index], otherCredentials.collateralProvider)
+	}
+	assert.NotSame(t, providers[0], providers[1])
+	var wg sync.WaitGroup
+	for _, provider := range providers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var first *Collateral
+			for i := 0; i < 2; i++ {
+				result, err := provider.GetCollateral(quote)
+				if assert.NoError(t, err) {
+					assert.Equal(t, collateral.TcbInfo, result.TcbInfo)
+					assert.Equal(t, collateral.QeIdentity, result.QeIdentity)
+					if i == 0 {
+						first = result
+					} else {
+						assert.Same(t, first, result)
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	assert.Equal(t, int32(4), proxyCounts[0].Load())
+	assert.Equal(t, int32(4), proxyCounts[1].Load())
+	assert.Equal(t, int32(8), originCount.Load())
+	_, err = NewQuoteVerifierWithProxy("http://pccs.invalid", "http://user:secret@%zz")
+	require.ErrorContains(t, err, "ProxyURL")
+	assert.NotContains(t, err.Error(), "secret")
+}
 
 func newCollateralTestServer(collateral *Collateral, requestCount *atomic.Int32) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
@@ -230,6 +296,8 @@ func TestQuoteVerifiersShareProviders(t *testing.T) {
 	first := NewQuoteVerifier("https://shared.example.com")
 	second := NewQuoteVerifier("https://shared.example.com/sgx/certification/v4/")
 	other := NewQuoteVerifier("https://other.example.com")
+	defaultProxy, err := NewQuoteVerifierWithProxy("https://shared.example.com/sgx/certification/v4/", "")
+	require.NoError(t, err)
 
 	firstProvider, ok := first.collateralProvider.(*CollateralProvider)
 	require.True(t, ok)
@@ -239,6 +307,8 @@ func TestQuoteVerifiersShareProviders(t *testing.T) {
 	require.True(t, ok)
 
 	assert.Same(t, firstProvider, secondProvider)
+	assert.Same(t, firstProvider, defaultProxy.collateralProvider)
+	assert.Nil(t, firstProvider.httpClient.Transport)
 	assert.NotSame(t, firstProvider, otherProvider)
 	assert.NotSame(t, NewCollateralProvider("https://shared.example.com"), NewCollateralProvider("https://shared.example.com"))
 }

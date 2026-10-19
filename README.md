@@ -24,7 +24,7 @@ The CMaaS Client SDK abstracts the complexity of various security hardening into
 
 - **SDK Library** (`sdk/`): Core client implementation with attestation, verification and encryption
 - **CLI Tool** (`cmd/cmaas-client/`): Command-line tool demonstrating SDK usage
-- **OpenAI-Compatible Proxy** (`cmd/openai-proxy/`): HTTP server that exposes `/v1/chat/completions` backed by the SDK, so existing OpenAI clients (Python/JS SDKs, vLLM benchmark tools, etc.) can access the confidential inference service without code changes
+- **OpenAI-Compatible Proxy** (`cmd/openai-proxy/`): HTTP server that exposes `/v1/chat/completions` and `/v1/responses` backed by the SDK, so existing OpenAI clients can access the confidential inference service without code changes
 - **Anthropic-Compatible Proxy** (`cmd/anthropic-proxy/`): HTTP server that exposes `/v1/messages` for the Anthropic Messages API, so Anthropic SDKs and Claude Code can target the confidential inference service by only changing `base_url`
 - **Audit Tool** (`cmd/cmaas-audit/`): Offline verification of local transparency reports
 
@@ -167,6 +167,32 @@ Consume `Chunks` until the channel closes, then check `completion.Error`. Cancel
 
 See the standalone examples for [reasoning output](examples/reasoning/main.go) and [tool calls](examples/streaming-tools/main.go).
 
+#### Image Input
+
+Both APIs support text and image messages through `Message.ContentParts` when using a model with image input support. Images are passed as Base64 Data URLs; public URLs are not currently supported as direct inputs. The following example uses a JPEG image:
+
+```go
+imageBytes, err := os.ReadFile("image.jpg")
+if err != nil {
+    return err
+}
+dataURL := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(imageBytes)
+
+completion, err := client.Chat(context.Background(), &sdk.ChatCompletionRequest{
+    Messages: []sdk.Message{{
+        Role: "user",
+        ContentParts: []sdk.ContentPart{
+            {Type: "text", Text: "Describe this image."},
+            {Type: "image_url", ImageURL: &sdk.ImageURL{URL: dataURL}},
+        },
+    }},
+})
+if err != nil {
+    return err
+}
+fmt.Println(completion.Content)
+```
+
 #### SDK Options
 
 Common `Options` fields are listed below. `Client` uses `Options` directly; `SessionManager` uses `SessionManagerOptions.Options` for the same gateway, security verification, and audit settings. `Model` is set at initialization only for `Client`; `SessionManager` takes the model in each `Chat` call.
@@ -176,14 +202,15 @@ type Options struct {
     Endpoint string     // Model Studio gateway endpoint (required)
     APIKey   string     // Model Studio API key (required)
     Model    string     // Model code on Model Studio (required for Client)
+    ProxyURL string     // Optional HTTP(S) forward proxy for gateway and PCCS
 
     PubKeyCacheTTL           time.Duration // Public key cache TTL (default: 12h, -1 to disable)
     GatewayExtraHeaders      http.Header   // Additional Model Studio gateway headers
 
     TransparencyLogs          []sdk.TransparencyLogConfig // Trusted transparency log instance configurations
     TransparencyReportDir     string                      // Audit report directory (default: OS-specific)
-    DisableTransparencyReport bool                        // Disable local audit report persistence
     NoPromptInTransparencyReport bool                     // Exclude prompts from local transparency reports
+    DisableTransparencyReport bool                        // Disable local audit report persistence
 
     AllowAttestationFallback bool // Allow automatic fallback on attestation failure (default: false)
 }
@@ -192,6 +219,8 @@ type Options struct {
 **Options Details**:
 
 - **`Endpoint`**: Model Studio gateway endpoint.
+
+- **`ProxyURL`**: Optional HTTP(S) forward proxy for gateway and PCCS requests. Overrides environment proxy settings; leave empty to preserve default behavior.
 
 - **`PubKeyCacheTTL`**: Remote attestation verification requires fetching collateral from the TEE vendor and querying transparency log inclusion proofs, which may introduce significant latency. To reduce this overhead, the SDK caches verified server public keys. In load-balanced deployments, the client may connect to multiple backend nodes, and the cache significantly accelerates subsequent connections to previously verified nodes. Set this value to `-1` to disable the cache and force full verification every time.
 
@@ -255,6 +284,7 @@ bin/openai-proxy \
 Endpoints:
 
 - `POST /v1/chat/completions` — OpenAI Chat Completions (streaming and non-streaming)
+- `POST /v1/responses` — OpenAI Responses (streaming and non-streaming)
 
 Flags:
 
@@ -278,7 +308,9 @@ Flags:
 
 `DASHSCOPE_API_KEY` must be set in the environment.
 
-Example using `curl` against the chat endpoint:
+##### OpenAI-Compatible Chat
+
+Example using `curl` for chat completions:
 
 ```bash
 curl http://localhost:8080/v1/chat/completions \
@@ -313,9 +345,55 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)
 ```
 
+**Note**:
+
+- For image input in Chat Completions, use `image_url` content parts. The `image_url.url` field currently accepts only Base64 Data URLs, not public URLs.
+
+##### OpenAI-Compatible Responses
+
+Example using `curl` against the responses endpoint:
+
+```bash
+curl http://localhost:8080/v1/responses \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "<code>",
+    "instructions": "You are a helpful assistant.",
+    "input": "What is confidential computing?",
+    "temperature": 0.7,
+    "max_output_tokens": 128,
+    "store": false,
+    "stream": false
+  }'
+```
+
+Example with the OpenAI Python SDK (responses):
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8080/v1", api_key="ignored")
+resp = client.responses.create(
+    model="<code>",
+    instructions="You are a helpful assistant.",
+    input="What is confidential computing?",
+    temperature=0.7,
+    max_output_tokens=128,
+    store=False,
+)
+print(resp.output_text)
+```
+
+**Note**:
+
+- For image input in Responses, use `input_image` content parts. The `image_url` field currently accepts only Base64 Data URLs, not public URLs.
+- Responses supports stateless requests only. Parameters related to stored conversations and background execution (`previous_response_id`, `conversation`, `background`) are unsupported. Built-in tools such as web search and code execution are unsupported.
+
 #### Anthropic-Compatible Proxy (`cmd/anthropic-proxy/`)
 
 Exposes the Anthropic Messages API so the official Anthropic SDKs and the Claude Code CLI can be pointed at a CMaaS backend. The proxy translates the Anthropic protocol into the SDK's OpenAI-shaped request, and translates the response back into Anthropic-style streaming events (`message_start` / `content_block_*` / `message_delta` / `message_stop`).
+
+For text and image messages, pass images as `image` content blocks. The `source` field currently accepts only Base64 image data (`type="base64"`, `media_type`, and `data`), not public URLs.
 
 ```bash
 # From the repository root

@@ -37,7 +37,7 @@ import (
 func TestHTTPClientCloseCancelsActiveStreamBeforeWaiting(t *testing.T) {
 	streamShutdown, cancelStreams := context.WithCancel(context.Background())
 	client := &Client{streamShutdown: streamShutdown, cancelStreams: cancelStreams}
-	transport := newHTTPTransport(client)
+	transport := newHTTPTransport(client, &http.Client{Timeout: time.Hour})
 	client.transport = transport
 	streamCtx, cleanupStream := client.streamContext(context.Background())
 	transport.activeStreams.Add(1)
@@ -447,7 +447,7 @@ func TestHTTPKeyNegotiationLocalFailureKeepsGatewayRequestID(t *testing.T) {
 		model:    "test-model",
 		route:    routeForModel("test-model"),
 	}
-	transport := newHTTPTransport(client)
+	transport := newHTTPTransport(client, &http.Client{Timeout: time.Hour})
 	transport.http = server.Client()
 
 	_, _, _, err := transport.performKeyNegotiation(context.Background(), "sess-001")
@@ -472,7 +472,7 @@ func TestHTTPInferenceLocalFailureKeepsGatewayRequestID(t *testing.T) {
 		model:    "test-model",
 		route:    routeForModel("test-model"),
 	}
-	transport := newHTTPTransport(client)
+	transport := newHTTPTransport(client, &http.Client{Timeout: time.Hour})
 	transport.http = server.Client()
 	session := &httpSession{
 		sessionKey:   make([]byte, 32),
@@ -746,4 +746,94 @@ func TestReadStreamResponseAcceptsDoneEvent(t *testing.T) {
 func TestRecoverableHTTPSessionErrorsOnlyRetriesUnavailable(t *testing.T) {
 	assert.True(t, isRecoverableHTTPSessionError(&APIError{Code: sessionKeyUnavailableCode}))
 	assert.False(t, isRecoverableHTTPSessionError(&APIError{Code: "SessionKeyLimitExceeded"}))
+}
+
+// TestSDKProxyGatewayIsolation exercises real CONNECT tunnels, key negotiation,
+// encrypted inference and streams through two independent Client/Manager instances.
+func TestSDKProxyGatewayIsolation(t *testing.T) {
+	for _, managerAPI := range []bool{false, true} {
+		for _, streaming := range []bool{false, true} {
+			for _, secureProxy := range []bool{false, true} {
+				t.Run(fmt.Sprintf("Manager%tStream%tHTTPSProxy%t", managerAPI, streaming, secureProxy), func(t *testing.T) {
+					t.Setenv("NO_PROXY", "*")
+					state := newHTTPRecoveryTestServer(t)
+					origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						assert.Empty(t, r.Header.Get("Proxy-Authorization"))
+						assert.Equal(t, "Bearer test-api-key", r.Header.Get("Authorization"))
+						var req dashScopeGatewayHTTPRequest
+						if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&req)) {
+							return
+						}
+						if req.Input["action"] == "key_negotiation" {
+							state.handleKeyNegotiation(w, r, req)
+							return
+						}
+						key := state.recordInferenceRequest(r, req)
+						if streaming {
+							state.writeStreamInference(w, key, "answer")
+						} else {
+							state.writeNonStreamInference(w, key, "answer")
+						}
+					}))
+					defer origin.Close()
+					first, firstCount := newGatewayProxy(t, origin.Listener.Addr().String(), secureProxy)
+					second, secondCount := newGatewayProxy(t, origin.Listener.Addr().String(), secureProxy)
+					trustProxyTestServers(t, origin, first, second)
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					var calls []func() (*ChatCompletion, error)
+					for index, proxy := range []*httptest.Server{first, second} {
+						opts := Options{
+							Endpoint: origin.URL + "/api/v1/services", APIKey: "test-api-key",
+							Model: "test-model", ProxyURL: authenticatedProxyURL(t, proxy.URL),
+							DisableTransparencyReport: true,
+						}
+						req := &ChatCompletionRequest{Stream: streaming, Messages: []Message{{Role: "user", Content: "hello"}}}
+						if managerAPI {
+							manager, err := NewSessionManager(&SessionManagerOptions{Options: opts})
+							require.NoError(t, err)
+							defer manager.Close()
+							manager.verifier.pubKeyCache.SetDefault(state.serverPubKeyPEM, &verifiedPubKeyCacheEntry{verifiedAt: time.Now()})
+							headers := http.Header{"X-Session-Affinity": {fmt.Sprintf("proxy-%d", index)}}
+							calls = append(calls, func() (*ChatCompletion, error) { return manager.Chat(ctx, "test-model", headers, req) })
+						} else {
+							client, err := NewClient(&opts)
+							require.NoError(t, err)
+							defer client.Close()
+							client.pubKeyCache.SetDefault(state.serverPubKeyPEM, &verifiedPubKeyCacheEntry{verifiedAt: time.Now()})
+							calls = append(calls, func() (*ChatCompletion, error) { return client.Chat(ctx, req) })
+						}
+					}
+					var wg sync.WaitGroup
+					for _, call := range calls {
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							completion, err := call()
+							if !assert.NoError(t, err) {
+								return
+							}
+							if streaming {
+								var content strings.Builder
+								for chunk := range completion.Chunks {
+									content.WriteString(chunk.Content)
+								}
+								assert.NoError(t, completion.Error)
+								assert.Equal(t, "answer", content.String())
+							} else {
+								assert.Equal(t, "answer", completion.Content)
+							}
+						}()
+					}
+					wg.Wait()
+					assert.Greater(t, firstCount.Load(), int32(0))
+					assert.Greater(t, secondCount.Load(), int32(0))
+					state.mu.Lock()
+					assert.Equal(t, 2, state.keyNegotiations)
+					assert.Equal(t, 2, state.inferences)
+					state.mu.Unlock()
+				})
+			}
+		}
+	}
 }

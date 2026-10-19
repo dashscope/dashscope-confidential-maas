@@ -316,6 +316,46 @@ func TestExtractAAELContainerEventsIgnoresOtherDomains(t *testing.T) {
 	assert.Empty(t, events)
 }
 
+// TestExtractTDPayloadMeasurementFromPAIEventLog verifies the kernel measurement comes from the td_payload binary event.
+func TestExtractTDPayloadMeasurementFromPAIEventLog(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "quote", "tdx_CCEL_data_pai"))
+	require.NoError(t, err)
+
+	digest, blobLength, err := ExtractTDPayloadMeasurement(data)
+	require.NoError(t, err)
+	assert.Equal(t, "85619a9146b5c1409bf034bdabd6d93df26a5a23b41b43f92a7a4025760a1c4f110194ae75a2b9625b0de97f2b00fc8f", digest)
+	assert.Equal(t, uint64(32<<20), blobLength)
+}
+
+// TestExtractTDPayloadMeasurementRejectsWrongRegister verifies the payload binary must be measured into RTMR1.
+func TestExtractTDPayloadMeasurementRejectsWrongRegister(t *testing.T) {
+	data := testTDPayloadEventLog(t, strings.Repeat("a", 96), 32<<20, 1)
+
+	_, _, err := ExtractTDPayloadMeasurement(data)
+	assert.ErrorContains(t, err, "must extend RTMR1")
+}
+
+// TestExtractTDPayloadMeasurementRejectsMalformedEvent verifies the fixed firmware-blob event layout is enforced.
+func TestExtractTDPayloadMeasurementRejectsMalformedEvent(t *testing.T) {
+	data := testTDPayloadEventLog(t, strings.Repeat("a", 96), 32<<20, 2)
+	const eventSizeOffset = 65 + 12 + 2 + sha512.Size384
+	binary.LittleEndian.PutUint32(data[eventSizeOffset:eventSizeOffset+4], 27)
+	data = data[:len(data)-1]
+
+	_, _, err := ExtractTDPayloadMeasurement(data)
+	assert.ErrorContains(t, err, "invalid td_payload event size")
+}
+
+// TestExtractTDPayloadMeasurementRejectsConflicts verifies duplicate payload events must agree on digest and length.
+func TestExtractTDPayloadMeasurementRejectsConflicts(t *testing.T) {
+	data := testTDPayloadEventLog(t, strings.Repeat("a", 96), 32<<20, 2)
+	second := testTDPayloadEventLog(t, strings.Repeat("b", 96), 32<<20, 2)
+	data = append(data, second[65:]...)
+
+	_, _, err := ExtractTDPayloadMeasurement(data)
+	assert.ErrorContains(t, err, "conflicting td_payload events")
+}
+
 func TestNewTDEventLogRejectsTruncatedInput(t *testing.T) {
 	// Truncated attacker-controlled eventlogs must return an error instead of panicking.
 	data := testAAELEventLog("alibabacloud.com kangaroo/pull-image {\"reference\":\"repo/cmaas-runtime:tag\",\"digest\":\"sha256:"+strings.Repeat("a", 64)+"\"}", 4)
@@ -365,5 +405,33 @@ func testAAELEventLog(eventData string, register uint32) []byte {
 	copy(entry[14:14+len(digest)], digest[:])
 	binary.LittleEndian.PutUint32(entry[14+len(digest):18+len(digest)], uint32(len(taggedEvent)))
 	copy(entry[18+len(digest):], taggedEvent)
+	return append(header, entry...)
+}
+
+func testTDPayloadEventLog(t *testing.T, digestHex string, blobLength uint64, register uint32) []byte {
+	t.Helper()
+	header := make([]byte, 65)
+	binary.LittleEndian.PutUint32(header[4:8], EV_NO_ACTION)
+	binary.LittleEndian.PutUint32(header[8:12], 1)
+	binary.LittleEndian.PutUint32(header[56:60], 1)
+	binary.LittleEndian.PutUint16(header[60:62], 0x000c)
+	binary.LittleEndian.PutUint16(header[62:64], TDX_RTMR_LENGTH_BY_BYTES)
+
+	digest, err := hex.DecodeString(digestHex)
+	require.NoError(t, err)
+	event := make([]byte, 1+len(tdPayloadDescriptor)+16)
+	event[0] = byte(len(tdPayloadDescriptor))
+	copy(event[1:], tdPayloadDescriptor)
+	binary.LittleEndian.PutUint64(event[1+len(tdPayloadDescriptor):], 0x861000)
+	binary.LittleEndian.PutUint64(event[1+len(tdPayloadDescriptor)+8:], blobLength)
+
+	entry := make([]byte, 12+2+len(digest)+4+len(event))
+	binary.LittleEndian.PutUint32(entry[:4], register)
+	binary.LittleEndian.PutUint32(entry[4:8], EV_EFI_PLATFORM_FIRMWARE_BLOB2)
+	binary.LittleEndian.PutUint32(entry[8:12], 1)
+	binary.LittleEndian.PutUint16(entry[12:14], 0x000c)
+	copy(entry[14:14+len(digest)], digest)
+	binary.LittleEndian.PutUint32(entry[14+len(digest):18+len(digest)], uint32(len(event)))
+	copy(entry[18+len(digest):], event)
 	return append(header, entry...)
 }

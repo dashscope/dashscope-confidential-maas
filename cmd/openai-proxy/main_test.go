@@ -194,6 +194,41 @@ func TestChatCompletionsRejectsInvalidCompatibilityParameters(t *testing.T) {
 	}
 }
 
+func TestCompletionsTypeErrorsPreserveErrorContract(t *testing.T) {
+	// Both completion endpoints retain their error contract for field type errors.
+	endpoints := []struct{ path, input string }{
+		{"/v1/chat/completions", `"messages":[{"role":"user","content":"hi"}]`},
+		{"/v1/completions", `"prompt":"hi"`},
+	}
+	cases := []struct{ name, field, message string }{
+		{"temperature", `"temperature":"bad"`, "'temperature' must be Float"},
+		{"max tokens", `"max_tokens":1.5`, "Type of max_tokens should be integer"},
+		{"top p", `"top_p":{}`, "Type of top_p should be float"},
+	}
+	for _, endpoint := range endpoints {
+		for _, stream := range []bool{false, true} {
+			for _, tc := range cases {
+				t.Run(fmt.Sprintf("%s/stream=%t/%s", endpoint.path, stream, tc.name), func(t *testing.T) {
+					body := fmt.Sprintf(`{"model":"test-model",%s,"stream":%t,%s}`, endpoint.input, stream, tc.field)
+					rr := httptest.NewRecorder()
+					(&handler{}).ServeHTTP(rr, httptest.NewRequest(http.MethodPost, endpoint.path, strings.NewReader(body)))
+
+					require.Equal(t, http.StatusBadRequest, rr.Code)
+					assert.Equal(t, "application/json", rr.Header().Get("Content-Type"))
+					var envelope openAIErrorResponse
+					require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &envelope))
+					assert.Equal(t, "invalid_parameter_error", envelope.Error.Code)
+					assert.Equal(t, "invalid_request_error", envelope.Error.Type)
+					assert.Equal(t, tc.message, envelope.Error.Message)
+					assert.Nil(t, envelope.Error.Param)
+					assert.NotEmpty(t, envelope.RequestID)
+					assert.Equal(t, "chatcmpl-"+envelope.RequestID, envelope.ID)
+				})
+			}
+		}
+	}
+}
+
 func TestApplyChatParametersStopString(t *testing.T) {
 	var req openAIChatRequest
 	require.NoError(t, json.Unmarshal([]byte(`{"stop":"END"}`), &req))
@@ -344,15 +379,14 @@ func TestValidateChatRequestSemanticsRejectsMultipleChoicesWithLogprobs(t *testi
 	assert.Equal(t, "<400> InternalError.Algo.InvalidParameter: The n parameter must be 1", fieldErr.Message)
 }
 
-func TestConvertOpenAIMessagesAppendsEmptyUserWhenMissing(t *testing.T) {
+func TestConvertOpenAIMessagesPreservesHistoryWithoutUser(t *testing.T) {
 	msgs := convertOpenAIMessagesToSDK([]openAIMessage{
 		{Role: "system", Content: "You are helpful."},
 	})
 
-	require.Len(t, msgs, 2)
+	require.Len(t, msgs, 1)
 	assert.Equal(t, "system", msgs[0].Role)
-	assert.Equal(t, "user", msgs[1].Role)
-	assert.Equal(t, "", msgs[1].Content)
+	assert.Equal(t, "You are helpful.", msgs[0].Content)
 }
 
 func TestConvertOpenAIMessagesDoesNotCreateUserForEmptyInput(t *testing.T) {
@@ -1162,6 +1196,44 @@ func TestValidateChatRequestSemanticsAllowsDocumentedIntegerBoundaries(t *testin
 	var req openAIChatRequest
 	require.NoError(t, json.Unmarshal(body, &req))
 	assert.NoError(t, validateChatRequestSemantics(&req))
+}
+
+// TestWriteResponseImageUsage preserves normalized SDK image details in both response modes.
+func TestWriteResponseImageUsage(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("Stream=%t", stream), func(t *testing.T) {
+			completion := &sdk.ChatCompletion{Usage: sdk.TokenUsage{
+				PromptTokens: 600, CompletionTokens: 2, TotalTokens: 602,
+				PromptTokensDetails: map[string]interface{}{"cached_tokens": 32, "image_tokens": 500, "text_tokens": 100},
+			}}
+			rr := httptest.NewRecorder()
+			var usage openAIUsage
+			if stream {
+				chunks := make(chan sdk.ChatCompletionChunk)
+				close(chunks)
+				completion.Chunks = chunks
+				(&handler{}).writeStream(rr, completion, "chatcmpl-test", 123, "main", true, false, false, false, nil)
+				events := streamDataEvents(rr.Body.String())
+				require.NotEmpty(t, events)
+				var chunk openAIChunk
+				require.NoError(t, json.Unmarshal([]byte(events[len(events)-1]), &chunk))
+				require.NotNil(t, chunk.Usage)
+				assert.Empty(t, chunk.Choices)
+				usage = *chunk.Usage
+			} else {
+				(&handler{}).writeResponse(rr, completion, "chatcmpl-test", 123, "main", false, false, false, nil)
+				var response struct {
+					Usage openAIUsage `json:"usage"`
+				}
+				require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &response))
+				usage = response.Usage
+			}
+			assert.Equal(t, 600, usage.PromptTokens)
+			assert.Equal(t, 2, usage.CompletionTokens)
+			assert.Equal(t, 602, usage.TotalTokens)
+			assert.Equal(t, map[string]interface{}{"cached_tokens": float64(32), "image_tokens": float64(500), "text_tokens": float64(100)}, usage.PromptTokensDetails)
+		})
+	}
 }
 
 func TestWriteStreamSendsSeparateUsageChunk(t *testing.T) {
@@ -2090,7 +2162,7 @@ func TestConvertOpenAIMessagesToSDKNormalizesStringContentPart(t *testing.T) {
 		"messages":[{
 			"role":"user",
 			"content":[
-				{"type":"image_url","image_url":{"url":"https://example.com/a.png"}},
+				{"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8="}},
 				"describe it"
 			]
 		}]
@@ -2113,7 +2185,7 @@ func TestConvertOpenAIMessagesToSDKPreservesImageURLContent(t *testing.T) {
 			"role":"user",
 			"content":[
 				{"type":"text","text":"describe it"},
-				{"type":"image_url","image_url":{"url":"https://example.com/a.png","detail":"auto"}}
+				{"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8=","detail":"auto"}}
 			]
 		}]
 	}`), &req)
@@ -2126,7 +2198,7 @@ func TestConvertOpenAIMessagesToSDKPreservesImageURLContent(t *testing.T) {
 	assert.Equal(t, "text", messages[0].ContentParts[0].Type)
 	assert.Equal(t, "describe it", messages[0].ContentParts[0].Text)
 	require.NotNil(t, messages[0].ContentParts[1].ImageURL)
-	assert.Equal(t, "https://example.com/a.png", messages[0].ContentParts[1].ImageURL.URL)
+	assert.Equal(t, "data:image/png;base64,aGVsbG8=", messages[0].ContentParts[1].ImageURL.URL)
 	assert.Equal(t, "auto", messages[0].ContentParts[1].ImageURL.Detail)
 }
 
@@ -2326,6 +2398,58 @@ func TestReasoningHistoryProxyRejectsNonAssistantHistory(t *testing.T) {
 	}
 }
 
+// TestRequestsPassThroughAPIKey verifies both inference endpoints propagate the request credential and gateway errors.
+func TestRequestsPassThroughAPIKey(t *testing.T) {
+	t.Setenv("CMAAS_GATEWAY_EXTRA_HEADERS", "")
+	calls := make(chan struct{}, 16)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls <- struct{}{}
+		assert.Equal(t, "Bearer request-key", r.Header.Get("Authorization"))
+		assert.Empty(t, r.Header.Get("X-Untrusted"))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = fmt.Fprint(w, `{"code":"AccessDenied","message":"model permission denied","request_id":"gateway-auth-id"}`)
+	}))
+	defer server.Close()
+	mgr, err := sdk.NewSessionManager(&sdk.SessionManagerOptions{
+		Options: sdk.Options{
+			Endpoint: server.URL + "/api/v1/services", APIKey: "must-not-be-used",
+			DisableTransparencyReport: true,
+		},
+		APIKeyPassthrough: true,
+	})
+	require.NoError(t, err)
+	defer mgr.Close()
+	h := &handler{manager: mgr}
+	for _, endpoint := range []struct{ path, body string }{
+		{"/v1/chat/completions", `{"model":"model","messages":[{"role":"user","content":"hello"}],"stream":%t}`},
+		{"/v1/completions", `{"model":"model","prompt":"hello","stream":%t}`},
+	} {
+		for _, stream := range []bool{false, true} {
+			for _, authorization := range []string{"", "Basic secret", "Bearer request-key"} {
+				req := httptest.NewRequest(http.MethodPost, endpoint.path, strings.NewReader(fmt.Sprintf(endpoint.body, stream)))
+				req.Header.Set("Authorization", authorization)
+				req.Header.Set("X-Untrusted", "not-forwarded")
+				rr := httptest.NewRecorder()
+				h.ServeHTTP(rr, req)
+				var response openAIErrorResponse
+				require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &response))
+				if authorization == "Bearer request-key" {
+					assert.Equal(t, http.StatusForbidden, rr.Code)
+					assert.Equal(t, "AccessDenied", response.Error.Code)
+					assert.Equal(t, "gateway-auth-id", response.RequestID)
+				} else {
+					assert.Equal(t, http.StatusUnauthorized, rr.Code)
+					assert.Equal(t, "invalid_api_key", response.Error.Code)
+				}
+				assert.NotContains(t, rr.Body.String(), "secret")
+				assert.NotContains(t, rr.Body.String(), "request-key")
+			}
+		}
+	}
+	assert.Len(t, calls, 4, "invalid credentials must not trigger negotiation")
+}
+
 // TestRequestsForwardModel checks the model sent by each handler, stopping at key negotiation.
 func TestRequestsForwardModel(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2452,4 +2576,52 @@ func TestRequestsRejectEmptyModel(t *testing.T) {
 			assert.Contains(t, rr.Body.String(), "model")
 		}
 	}
+}
+
+// TestChatCompletionsRejectsRemoteImages rejects external image sources before SDK initialization.
+func TestChatCompletionsRejectsRemoteImages(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, url := range []string{"https://example.com/a.png", "http://127.0.0.1/a.png", "file:///image.png"} {
+			body, err := json.Marshal(map[string]interface{}{
+				"model": "test-model", "stream": stream,
+				"messages": []map[string]interface{}{{"role": "user", "content": []map[string]interface{}{
+					{"type": "image_url", "image_url": map[string]interface{}{"url": url}},
+				}}},
+			})
+			require.NoError(t, err)
+			recorder := httptest.NewRecorder()
+			(&handler{}).ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)))
+			assert.Equal(t, http.StatusBadRequest, recorder.Code)
+			assert.Contains(t, recorder.Body.String(), "messages[0].content[0].image_url.url")
+			assert.Contains(t, recorder.Body.String(), "remote URLs are not supported")
+		}
+	}
+}
+
+// TestChatCompletionsRejectsConflictingContent rejects conflicting fields before initializing the SDK for either response mode.
+func TestChatCompletionsRejectsConflictingContent(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, content := range []string{
+			`{"type":"text","text":"private-text","image_url":{"url":"data:image/png;base64,aGVsbG8="}}`,
+			`{"type":"text","text":"","image_url":{}}`,
+			`{"type":"image_url","text":"private-text","image_url":{"url":"data:image/png;base64,aGVsbG8="}}`,
+			`{"type":"image_url","text":" ","image_url":{"url":"data:image/png;base64,aGVsbG8="}}`,
+		} {
+			body := fmt.Sprintf(`{"model":"test-model","stream":%t,"messages":[{"role":"user","content":[%s]}]}`, stream, content)
+			recorder := httptest.NewRecorder()
+			(&handler{}).ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
+			assert.Equal(t, http.StatusBadRequest, recorder.Code)
+			assert.Contains(t, recorder.Body.String(), "messages[0].content[0]")
+			assert.Contains(t, recorder.Body.String(), "separate content parts")
+			assert.NotContains(t, recorder.Body.String(), "private-text")
+			assert.NotContains(t, recorder.Body.String(), "aGVsbG8=")
+		}
+	}
+}
+
+// TestChatRequestAllowsSeparateContent keeps mixed text/image parts, empty text and unrelated extension fields valid.
+func TestChatRequestAllowsSeparateContent(t *testing.T) {
+	var req openAIChatRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"model":"test-model","messages":[{"role":"user","content":[{"type":"text","text":"","image_url":null},{"type":"image_url","text":"","image_url":{"url":"data:image/png;base64,aGVsbG8="},"max_pixels":65536}]}]}`), &req))
+	assert.NoError(t, validateChatRequestSemantics(&req))
 }

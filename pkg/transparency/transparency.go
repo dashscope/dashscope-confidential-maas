@@ -28,8 +28,10 @@ import (
 const (
 	ReleaseManifestSchemaVersion = "1.0.0"
 	DSSEPayloadType              = "application/vnd.alibabacloud.confidential-computing.release+json"
+	tdKernelPayloadSize          = 32 << 20
 
 	MeasurementTypeTDShim       = "tdx.td-shim"
+	MeasurementTypeTDKernel     = "tdx.kernel"
 	MeasurementTypeCMAASRuntime = "container.image.cmaas-runtime"
 
 	VerificationMaterialTypePublicKey = "public_key"
@@ -95,7 +97,7 @@ func ValidateReleaseManifest(manifest *ReleaseManifest) error {
 			return fmt.Errorf("duplicate measurement type %q", measurement.Type)
 		}
 		switch measurement.Type {
-		case MeasurementTypeTDShim:
+		case MeasurementTypeTDShim, MeasurementTypeTDKernel:
 			if err := validateCanonicalHexMeasurement(measurement, "", 96); err != nil {
 				return err
 			}
@@ -220,6 +222,19 @@ func ExtractContainerImageDigest(eventLog []byte, repositoryName string) (string
 	return digest, nil
 }
 
+// ExtractKernelMeasurement returns the SHA-384 measurement of the 32 MiB TD
+// payload binary recorded in the TDX event log.
+func ExtractKernelMeasurement(eventLog []byte) (string, error) {
+	digest, blobLength, err := tdx.ExtractTDPayloadMeasurement(eventLog)
+	if err != nil {
+		return "", fmt.Errorf("extract kernel measurement: %w", err)
+	}
+	if blobLength != tdKernelPayloadSize {
+		return "", fmt.Errorf("extract kernel measurement: td_payload length must be %d bytes, got %d", tdKernelPayloadSize, blobLength)
+	}
+	return digest, nil
+}
+
 // VerifyTEEMeasurements cross-validates known Release Manifest measurements
 // against TDX evidence. Unknown measurement types are skipped.
 func VerifyTEEMeasurements(manifest *ReleaseManifest, evidence json.RawMessage, teeType string) error {
@@ -270,7 +285,7 @@ func VerifyTEEMeasurements(manifest *ReleaseManifest, evidence json.RawMessage, 
 			}
 			verified++
 
-		case MeasurementTypeCMAASRuntime:
+		case MeasurementTypeTDKernel, MeasurementTypeCMAASRuntime:
 			if eventLogBytes == nil {
 				if tdxEvidence.CCEventLog == "" {
 					return fmt.Errorf("cc_eventlog is required in TDX evidence")
@@ -285,7 +300,13 @@ func VerifyTEEMeasurements(manifest *ReleaseManifest, evidence json.RawMessage, 
 			if err != nil {
 				return err
 			}
-			actual, err := ExtractContainerImageDigest(eventLogBytes, "cmaas-runtime")
+			var actual string
+			switch measurement.Type {
+			case MeasurementTypeTDKernel:
+				actual, err = ExtractKernelMeasurement(eventLogBytes)
+			case MeasurementTypeCMAASRuntime:
+				actual, err = ExtractContainerImageDigest(eventLogBytes, "cmaas-runtime")
+			}
 			if err != nil {
 				return err
 			}

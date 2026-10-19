@@ -25,10 +25,12 @@ import (
 	"log"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/dashscope/dashscope-confidential-maas/pkg/tdx"
+	"github.com/dashscope/dashscope-confidential-maas/pkg/utils"
 
 	"github.com/patrickmn/go-cache"
 )
@@ -50,6 +52,13 @@ type SessionManagerOptions struct {
 	// SessionsPerModel caps concurrently cached sessions per model (LRU).
 	// Default: 8192.
 	SessionsPerModel int
+
+	// APIKeyPassthrough requires a single Authorization: Bearer header on each
+	// Chat call. The request key authenticates negotiation, inference and recovery;
+	// Options.APIKey is ignored. Static Authorization extra headers are rejected.
+	// Sessions are isolated by credential as well as model and affinity, while
+	// sharing the per-model cache capacity. Disabled by default.
+	APIKeyPassthrough bool
 
 	// SessionTTL expires idle sessions. Must be lower than the server-side
 	// session-key idle TTL. Default: 480s.
@@ -92,6 +101,7 @@ type Session struct {
 type SessionManager struct {
 	baseEndpoint        string
 	apiKey              string
+	apiKeyPassthrough   bool
 	gatewayExtraHeaders http.Header
 	httpClient          *http.Client
 
@@ -157,8 +167,8 @@ func NewSessionManager(opts *SessionManagerOptions) (*SessionManager, error) {
 	if opts.Endpoint == "" {
 		return nil, fmt.Errorf("endpoint is required")
 	}
-	if opts.APIKey == "" {
-		return nil, fmt.Errorf("API key is required")
+	if opts.APIKey == "" && !opts.APIKeyPassthrough {
+		return nil, fmt.Errorf("missing API key: set Options.APIKey or enable SessionManagerOptions.APIKeyPassthrough")
 	}
 	if !isHTTPEndpoint(opts.Endpoint) {
 		return nil, fmt.Errorf("manager requires an HTTP endpoint (http:// or https://)")
@@ -168,6 +178,13 @@ func NewSessionManager(opts *SessionManagerOptions) (*SessionManager, error) {
 	if err != nil {
 		return nil, err
 	}
+	apiKey := opts.APIKey
+	if opts.APIKeyPassthrough {
+		if _, exists := gatewayExtraHeaders["Authorization"]; exists {
+			return nil, fmt.Errorf("APIKeyPassthrough conflicts with static Authorization in GatewayExtraHeaders/CMAAS_GATEWAY_EXTRA_HEADERS; remove that header or disable passthrough")
+		}
+		apiKey = ""
+	}
 
 	ttl := opts.PubKeyCacheTTL
 	if ttl == 0 {
@@ -175,6 +192,7 @@ func NewSessionManager(opts *SessionManagerOptions) (*SessionManager, error) {
 	} else if ttl < 0 {
 		ttl = -1
 	}
+
 	var pubKeyCache *cache.Cache
 	if ttl > 0 {
 		pubKeyCache = cache.New(ttl, ttl/2)
@@ -219,16 +237,26 @@ func NewSessionManager(opts *SessionManagerOptions) (*SessionManager, error) {
 		shortSessionShards = defaultShortSessionShards
 	}
 
+	httpClient, err := utils.NewHTTPClientWithProxy(opts.ProxyURL, time.Hour)
+	if err != nil {
+		return nil, err
+	}
+	quoteVerifier, err := tdx.NewQuoteVerifierWithProxy("", opts.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
+
 	streamShutdown, cancelStreams := context.WithCancel(context.Background())
 	return &SessionManager{
 		baseEndpoint:        opts.Endpoint,
-		apiKey:              opts.APIKey,
+		apiKey:              apiKey,
+		apiKeyPassthrough:   opts.APIKeyPassthrough,
 		gatewayExtraHeaders: gatewayExtraHeaders,
-		httpClient:          &http.Client{Timeout: time.Hour},
+		httpClient:          httpClient,
 		verifier: &keyNegotiationVerifier{
 			pubKeyCache: pubKeyCache,
 			teeVerifiers: map[string]teeVerifier{
-				"TDX": &tdxVerifier{quoteVerifier: tdx.NewQuoteVerifier("")},
+				"TDX": &tdxVerifier{quoteVerifier: quoteVerifier},
 			},
 			transparencyServices: transparencyServices,
 			allowFallback:        opts.AllowAttestationFallback,
@@ -255,6 +283,19 @@ func NewSessionManager(opts *SessionManagerOptions) (*SessionManager, error) {
 // conflicting requests scatters across backend machines instead of staying
 // pinned to a fixed backup lane.
 func (m *SessionManager) Chat(ctx context.Context, model string, headers http.Header, req *ChatCompletionRequest) (*ChatCompletion, error) {
+	// Fixed-key managers own a single credential and retain the existing session
+	// ID derivation. Only passthrough needs credential-scoped session identities.
+	credentialScope := ""
+	apiKey := m.apiKey
+	if m.apiKeyPassthrough {
+		var err error
+		apiKey, err = requestBearerAPIKey(headers)
+		if err != nil {
+			return nil, err
+		}
+		digest := sha256.Sum256([]byte(apiKey))
+		credentialScope = hex.EncodeToString(digest[:]) + "\x00"
+	}
 	if req == nil {
 		return nil, &ValidationError{Message: "request is required"}
 	}
@@ -281,9 +322,13 @@ func (m *SessionManager) Chat(ctx context.Context, model string, headers http.He
 	if isRandomAffinity(affinity, headers) {
 		affinity = randomShortShardAffinity(m.shortSessionShards)
 	}
-	base := model + "\x00" + affinity
+	// The server isolates session keys by authenticated identity. Reusing a session
+	// across API keys may therefore fail key lookup and trigger renegotiation.
+	// Include the credential scope in passthrough mode to prevent such reuse.
+	// This base also determines session IDs, so changes may affect routing.
+	base := credentialScope + model + "\x00" + affinity
 
-	completion, chatErr := st.chat(ctx, m, base, sessionIDFromBase(base), req)
+	completion, chatErr := st.chat(ctx, m, apiKey, base, sessionIDFromBase(base), req)
 	if m.reportWriter != nil {
 		if chatErr == nil && completion != nil && completion.streamDone != nil {
 			m.reportWG.Add(1)
@@ -304,6 +349,31 @@ func (m *SessionManager) Chat(ctx context.Context, model string, headers http.He
 		return nil, chatErr
 	}
 	return completion, nil
+}
+
+// requestBearerAPIKey parses the authorization envelope, not the API key format.
+// Keys are opaque; only HTTP header safety and unambiguous framing are checked.
+func requestBearerAPIKey(headers http.Header) (string, error) {
+	var values []string
+	for name, entries := range headers {
+		if strings.EqualFold(name, "Authorization") {
+			values = append(values, entries...)
+		}
+	}
+	if len(values) == 1 && utils.ValidateExtraHeaders(http.Header{"Authorization": values}) == nil {
+		scheme, apiKey, found := strings.Cut(values[0], " ")
+		apiKey = strings.TrimLeft(apiKey, " ") // Spaces after the scheme are envelope separators.
+		// Reject boundary whitespace rather than silently changing a credential
+		// when HTTP intermediaries or serialization trim header values.
+		if found && strings.EqualFold(scheme, "Bearer") && apiKey != "" && strings.Trim(apiKey, " \t") == apiKey {
+			return apiKey, nil
+		}
+	}
+	return "", &APIError{
+		StatusCode: http.StatusUnauthorized,
+		Code:       "invalid_api_key",
+		Message:    "APIKeyPassthrough requires one valid Authorization: Bearer <API_KEY> header",
+	}
 }
 
 // Models returns the sorted list of models with per-model state (i.e. that
@@ -339,6 +409,9 @@ func (m *SessionManager) Close() error {
 	m.closeMu.Unlock()
 
 	m.activeStreams.Wait()
+	if m.httpClient != nil && m.httpClient.Transport != nil {
+		m.httpClient.CloseIdleConnections()
+	}
 
 	m.mu.Lock()
 	for _, st := range m.models {
@@ -426,7 +499,7 @@ func (m *SessionManager) streamContext(parent context.Context) (context.Context,
 	}
 }
 
-func (st *modelState) sessionForRequest(ctx context.Context, m *SessionManager, base, sessionID string) (*Session, error) {
+func (st *modelState) sessionForRequest(ctx context.Context, m *SessionManager, apiKey, base, sessionID string) (*Session, error) {
 	st.mu.Lock()
 	if e := st.lookupLocked(base); e != nil {
 		s := e.session
@@ -434,13 +507,13 @@ func (st *modelState) sessionForRequest(ctx context.Context, m *SessionManager, 
 		return s, nil
 	}
 	st.mu.Unlock()
-	return st.negotiateFor(ctx, m, base, sessionID, true, nil)
+	return st.negotiateFor(ctx, m, apiKey, base, sessionID, true, nil)
 }
 
 // negotiateFor serializes negotiations for one logical session. A waiter
 // rechecks the cache after the current negotiation completes, so a late initial
 // request cannot overwrite an in-progress recovery with an older lane.
-func (st *modelState) negotiateFor(ctx context.Context, m *SessionManager, base, target string, anySession bool, failed *Session) (*Session, error) {
+func (st *modelState) negotiateFor(ctx context.Context, m *SessionManager, apiKey, base, target string, anySession bool, failed *Session) (*Session, error) {
 	for {
 		st.mu.Lock()
 		if e := st.lookupLocked(base); e != nil && e.session != failed {
@@ -482,7 +555,7 @@ func (st *modelState) negotiateFor(ctx context.Context, m *SessionManager, base,
 		st.inflight[base] = call
 		st.mu.Unlock()
 
-		session, err := m.negotiate(ctx, st, target)
+		session, err := m.negotiate(ctx, st, apiKey, target)
 
 		st.mu.Lock()
 		delete(st.inflight, base)
@@ -499,8 +572,8 @@ func (st *modelState) negotiateFor(ctx context.Context, m *SessionManager, base,
 // refreshSession recovers the failed session by negotiating target. Cache
 // validation, invalidation, and registering the next negotiation happen under
 // one lock in negotiateFor, leaving no cache gap for a late initial request.
-func (st *modelState) refreshSession(ctx context.Context, m *SessionManager, base, target string, failed *Session) (*Session, error) {
-	return st.negotiateFor(ctx, m, base, target, false, failed)
+func (st *modelState) refreshSession(ctx context.Context, m *SessionManager, apiKey, base, target string, failed *Session) (*Session, error) {
+	return st.negotiateFor(ctx, m, apiKey, base, target, false, failed)
 }
 
 func (st *modelState) lookupLocked(base string) *sessionEntry {
@@ -566,23 +639,23 @@ func (st *modelState) invalidateIfStillLocked(base string, session *Session) {
 // retries session-level failures itself: the inference loops own the
 // recovery budget and decide whether to rekey in place or switch lanes
 // to a new session ID, so retries are not multiplied across layers.
-func (m *SessionManager) negotiate(ctx context.Context, st *modelState, sessionID string) (*Session, error) {
+func (m *SessionManager) negotiate(ctx context.Context, st *modelState, apiKey, sessionID string) (*Session, error) {
 	debugf("manager key negotiation started model=%q session_id_hash=%q", st.model, shortSessionID(sessionID))
-	session, err := m.negotiateOnce(ctx, st, sessionID)
+	session, err := m.negotiateOnce(ctx, st, apiKey, sessionID)
 	if err != nil {
 		debugf("manager key negotiation failed model=%q session_id_hash=%q error=%v", st.model, shortSessionID(sessionID), err)
 	}
 	return session, err
 }
 
-func (m *SessionManager) negotiateOnce(ctx context.Context, st *modelState, sessionID string) (*Session, error) {
+func (m *SessionManager) negotiateOnce(ctx context.Context, st *modelState, apiKey, sessionID string) (*Session, error) {
 	keyNegReq, clientPrivKey, clientPubKey, err := buildKeyNegotiationRequest(st.route, st.model)
 	if err != nil {
 		return nil, err
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, m.negotiationTimeout)
 	defer cancel()
-	resp, err := postDashScopeHTTP(requestCtx, m.httpClient, st.endpoint, m.apiKey, sessionID, m.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(keyNegReq))
+	resp, err := postDashScopeHTTP(requestCtx, m.httpClient, st.endpoint, apiKey, sessionID, m.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(keyNegReq))
 	if err != nil {
 		return nil, err
 	}

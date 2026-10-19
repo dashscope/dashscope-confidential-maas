@@ -59,6 +59,433 @@ func newSessionManagerForTest(t *testing.T, endpoint string, state *httpRecovery
 	return mgr
 }
 
+// TestManagerAPIKeyPassthroughConfiguration checks opt-in defaults and rejects conflicting static credentials.
+func TestManagerAPIKeyPassthroughConfiguration(t *testing.T) {
+	t.Setenv(gatewayExtraHeadersEnv, "")
+	opts := SessionManagerOptions{Options: Options{
+		Endpoint: "https://example.com/api/v1/services", DisableTransparencyReport: true,
+	}}
+	_, err := NewSessionManager(&opts)
+	require.EqualError(t, err, "missing API key: set Options.APIKey or enable SessionManagerOptions.APIKeyPassthrough")
+	opts.APIKeyPassthrough = true
+	mgr, err := NewSessionManager(&opts)
+	require.NoError(t, err)
+	require.NoError(t, mgr.Close())
+
+	opts.APIKey = "ignored-server-key"
+	mgr, err = NewSessionManager(&opts)
+	require.NoError(t, err)
+	assert.Empty(t, mgr.apiKey)
+	require.NoError(t, mgr.Close())
+
+	for _, fromEnv := range []bool{false, true} {
+		if fromEnv {
+			opts.GatewayExtraHeaders = nil
+			t.Setenv(gatewayExtraHeadersEnv, "Authorization=Bearer secret")
+		} else {
+			opts.GatewayExtraHeaders = http.Header{"authorization": {"Bearer secret"}}
+		}
+		_, err = NewSessionManager(&opts)
+		require.ErrorContains(t, err, "static Authorization")
+		assert.Contains(t, err.Error(), "GatewayExtraHeaders/CMAAS_GATEWAY_EXTRA_HEADERS")
+		assert.Contains(t, err.Error(), "remove that header or disable passthrough")
+		assert.NotContains(t, err.Error(), "secret")
+	}
+}
+
+// TestManagerAPIKeyPassthroughRejectsInvalidCredentials verifies missing or ambiguous identities fail before gateway access.
+func TestManagerAPIKeyPassthroughRejectsInvalidCredentials(t *testing.T) {
+	t.Setenv(gatewayExtraHeadersEnv, "")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Fail(t, "invalid credentials must not reach the gateway")
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	mgr, err := NewSessionManager(&SessionManagerOptions{
+		Options:           Options{Endpoint: server.URL, APIKey: "no-fallback", DisableTransparencyReport: true},
+		APIKeyPassthrough: true,
+	})
+	require.NoError(t, err)
+	defer mgr.Close()
+	for _, header := range []http.Header{
+		nil,
+		{"Authorization": {""}},
+		{"Authorization": {"Bearer "}},
+		{"Authorization": {"Basic secret"}},
+		{"Authorization": {"Bearer secret", "Bearer another"}},
+		{"Authorization": {"Bearer secret"}, "authorization": {"Bearer another"}},
+		{"Authorization": {"Bearer\tsecret"}},
+		{"Authorization": {"Bearer secret "}},
+		{"Authorization": {"Bearer secret\t"}},
+		{"Authorization": {"Bearer secret\r\nX-Test: value"}},
+		{"Authorization": {"Bearer secret\x00"}},
+		{"Authorization": {"Bearer secret\x7f"}},
+	} {
+		_, err := mgr.Chat(context.Background(), "test-model", header, &ChatCompletionRequest{
+			Messages: []Message{{Role: "user", Content: "hello"}},
+		})
+		var apiErr *APIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, http.StatusUnauthorized, apiErr.StatusCode)
+		assert.Equal(t, "invalid_api_key", apiErr.Code)
+		assert.NotContains(t, err.Error(), "secret")
+	}
+	assert.Empty(t, mgr.Models())
+}
+
+// TestRequestBearerAPIKeyPreservesOpaqueKeys verifies parsing does not impose a provider key format.
+func TestRequestBearerAPIKeyPreservesOpaqueKeys(t *testing.T) {
+	for _, key := range []string{"sk-simple", "opaque:@,=+/% Key", "secret,Bearer another", "with\tinternal-tab", "\u00a0opaque\u00a0"} {
+		got, err := requestBearerAPIKey(http.Header{"Authorization": {"bEaReR  " + key}})
+		require.NoError(t, err)
+		assert.Equal(t, key, got)
+	}
+}
+
+// TestManagerAPIKeyPassthroughConcurrentIsolation verifies encrypted requests reuse sessions only within the same credential and model.
+func TestManagerAPIKeyPassthroughConcurrentIsolation(t *testing.T) {
+	t.Setenv(gatewayExtraHeadersEnv, "")
+	keys := []string{"key-A", "opaque:@,=+/% Key"}
+	state := newHTTPRecoveryTestServer(t)
+	var mu sync.Mutex
+	owners := make(map[string]string)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req dashScopeGatewayHTTPRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		assert.Contains(t, keys, key)
+		id := r.Header.Get(dashScopeSessionIDHeader)
+		owner := key + "/" + req.Model
+		mu.Lock()
+		if previous, ok := owners[id]; ok {
+			assert.Equal(t, previous, owner, "session identity must not cross credentials or models")
+		} else {
+			owners[id] = owner
+		}
+		mu.Unlock()
+		assert.Empty(t, r.Header.Get("X-Untrusted"), "only the API key may be forwarded")
+		switch req.Input["action"] {
+		case "key_negotiation":
+			state.handleKeyNegotiation(w, r, req)
+		case "inference":
+			sessionKey := state.recordInferenceRequest(r, req)
+			if r.Header.Get("X-DashScope-SSE") == "enable" {
+				state.writeStreamInference(w, sessionKey, owner)
+			} else {
+				state.writeNonStreamInference(w, sessionKey, owner)
+			}
+		default:
+			assert.Fail(t, "unexpected action")
+		}
+	}))
+	defer server.Close()
+	mgr, err := NewSessionManager(&SessionManagerOptions{
+		Options: Options{
+			Endpoint:                  server.URL + "/api/v1/services",
+			DisableTransparencyReport: true,
+		},
+		APIKeyPassthrough: true,
+	})
+	require.NoError(t, err)
+	mgr.verifier.pubKeyCache.SetDefault(state.serverPubKeyPEM, &verifiedPubKeyCacheEntry{verifiedAt: time.Now()})
+	defer mgr.Close()
+
+	for round := 0; round < 2; round++ {
+		var wg sync.WaitGroup
+		for i := 0; i < 32; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				key := keys[i%2]
+				model := []string{"model-A", "model-B"}[(i/2)%2]
+				headers := http.Header{
+					"Authorization":                    {"bEaReR  " + key},
+					"X-Dashscope-Cmaas-Proxy-Affinity": {"same-affinity"},
+					"X-Untrusted":                      {"not-forwarded"},
+				}
+				completion, err := mgr.Chat(context.Background(), model, headers, &ChatCompletionRequest{
+					Messages: []Message{{Role: "user", Content: "hello"}}, Stream: i%3 == 0,
+				})
+				if !assert.NoError(t, err) {
+					return
+				}
+				if completion.Chunks != nil {
+					var text strings.Builder
+					for chunk := range completion.Chunks {
+						text.WriteString(chunk.Content)
+					}
+					assert.NoError(t, completion.Error)
+					assert.Equal(t, key+"/"+model, text.String())
+				} else {
+					assert.Equal(t, key+"/"+model, completion.Content)
+				}
+			}(i)
+		}
+		wg.Wait()
+	}
+	state.mu.Lock()
+	assert.Equal(t, 4, state.keyNegotiations, "two credentials by two models, including concurrent cold starts")
+	assert.Equal(t, 64, state.inferences)
+	state.mu.Unlock()
+	assert.Equal(t, 2, cachedSessionCount(mgr, "model-A"))
+	assert.Equal(t, 2, cachedSessionCount(mgr, "model-B"))
+}
+
+// TestManagerAPIKeyPassthroughRecovery preserves the captured credential through rekey, stream reopen and random-lane recovery.
+func TestManagerAPIKeyPassthroughRecovery(t *testing.T) {
+	t.Setenv(gatewayExtraHeadersEnv, "")
+	const requestKey = "opaque:@,=+/% Key"
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			state := newHTTPRecoveryTestServer(t)
+			releaseFirst := make(chan struct{})
+			firstSeen := make(chan struct{})
+			var mu sync.Mutex
+			attempts := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "Bearer "+requestKey, r.Header.Get("Authorization"))
+				var req dashScopeGatewayHTTPRequest
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+				if req.Input["action"] == "key_negotiation" {
+					state.handleKeyNegotiation(w, r, req)
+					return
+				}
+				sessionKey := state.recordInferenceRequest(r, req)
+				mu.Lock()
+				attempts++
+				n := attempts
+				mu.Unlock()
+				if stream && n == 1 {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					w.(http.Flusher).Flush()
+					close(firstSeen)
+					select {
+					case <-releaseFirst:
+					case <-r.Context().Done():
+						return
+					}
+					_, _ = fmt.Fprint(w, "event:error\n:HTTP_STATUS/422\ndata:{\"code\":\"UnprocessableEntity\",\"message\":\"Failed to decrypt request payload.\"}\n\n")
+					return
+				}
+				if n < 3 {
+					writeSessionUnavailable(w)
+					return
+				}
+				if stream {
+					state.writeStreamInference(w, sessionKey, "answer")
+				} else {
+					state.writeNonStreamInference(w, sessionKey, "answer")
+				}
+			}))
+			defer server.Close()
+			mgr := newSessionManagerForTest(t, server.URL, state, func(m *SessionManager) {
+				m.apiKeyPassthrough = true
+			})
+			defer mgr.Close()
+			headers := http.Header{"Authorization": {"Bearer " + requestKey}}
+			headers.Set("X-DashScope-CMaaS-Proxy-Affinity", "recovery")
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			completion, err := mgr.Chat(ctx, "model", headers, &ChatCompletionRequest{
+				Messages: []Message{{Role: "user", Content: "hello"}}, Stream: stream,
+			})
+			require.NoError(t, err)
+			if stream {
+				<-firstSeen
+				headers.Set("Authorization", "Bearer changed-after-return")
+				close(releaseFirst)
+				var text strings.Builder
+				for chunk := range completion.Chunks {
+					text.WriteString(chunk.Content)
+				}
+				require.NoError(t, completion.Error)
+				assert.Equal(t, "answer", text.String())
+			} else {
+				assert.Equal(t, "answer", completion.Content)
+			}
+			state.mu.Lock()
+			defer state.mu.Unlock()
+			assert.Equal(t, 3, state.keyNegotiations)
+			require.Len(t, state.sessionIDs, 3)
+			assert.Equal(t, state.sessionIDs[0], state.sessionIDs[1])
+			assert.NotEqual(t, state.sessionIDs[0], state.sessionIDs[2])
+		})
+	}
+}
+
+// TestManagerAPIKeyPassthroughRevocation verifies cached sessions never bypass gateway authorization or fall back to the configured key.
+func TestManagerAPIKeyPassthroughRevocation(t *testing.T) {
+	t.Setenv(gatewayExtraHeadersEnv, "")
+	state := newHTTPRecoveryTestServer(t)
+	var mu sync.Mutex
+	denialStatus := 0
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "Bearer caller-key", r.Header.Get("Authorization"))
+		mu.Lock()
+		requests++
+		status := denialStatus
+		mu.Unlock()
+		if status != 0 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = fmt.Fprint(w, `{"code":"AccessDenied","message":"denied","request_id":"denied-id"}`)
+			return
+		}
+		var req dashScopeGatewayHTTPRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		if req.Input["action"] == "key_negotiation" {
+			state.handleKeyNegotiation(w, r, req)
+		} else {
+			key := state.recordInferenceRequest(r, req)
+			state.writeNonStreamInference(w, key, "answer")
+		}
+	}))
+	defer server.Close()
+	mgr := newSessionManagerForTest(t, server.URL, state, func(m *SessionManager) { m.apiKeyPassthrough = true })
+	defer mgr.Close()
+	headers := http.Header{"Authorization": {"Bearer caller-key"}}
+	headers.Set("X-DashScope-CMaaS-Proxy-Affinity", "cached")
+	req := &ChatCompletionRequest{Messages: []Message{{Role: "user", Content: "hello"}}}
+	_, err := mgr.Chat(context.Background(), "model", headers, req)
+	require.NoError(t, err)
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		for _, stream := range []bool{false, true} {
+			mu.Lock()
+			denialStatus = status
+			before := requests
+			mu.Unlock()
+			req.Stream = stream
+			_, err := mgr.Chat(context.Background(), "model", headers, req)
+			var apiErr *APIError
+			require.ErrorAs(t, err, &apiErr)
+			assert.Equal(t, status, apiErr.StatusCode)
+			assert.Equal(t, "denied-id", apiErr.RequestID)
+			mu.Lock()
+			assert.Equal(t, before+1, requests, "authorization failure must not trigger recovery")
+			mu.Unlock()
+		}
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	assert.Equal(t, 1, state.keyNegotiations)
+}
+
+// TestManagerAPIKeyPassthroughSharesCacheLimit verifies rotation cannot multiply the configured per-model cache capacity.
+func TestManagerAPIKeyPassthroughSharesCacheLimit(t *testing.T) {
+	t.Setenv(gatewayExtraHeadersEnv, "")
+	state := newHTTPRecoveryTestServer(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req dashScopeGatewayHTTPRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		if req.Input["action"] == "key_negotiation" {
+			state.handleKeyNegotiation(w, r, req)
+		} else {
+			key := state.recordInferenceRequest(r, req)
+			state.writeNonStreamInference(w, key, "answer")
+		}
+	}))
+	defer server.Close()
+	mgr := newSessionManagerForTest(t, server.URL, state, func(m *SessionManager) {
+		m.apiKeyPassthrough = true
+		m.sessionsPerModel = 1
+	})
+	defer mgr.Close()
+	for _, key := range []string{"old-key", "rotated-key", "old-key"} {
+		h := http.Header{"Authorization": {"Bearer " + key}}
+		h.Set("X-DashScope-CMaaS-Proxy-Affinity", "same")
+		result, err := mgr.Chat(context.Background(), "model", h, &ChatCompletionRequest{
+			Messages: []Message{{Role: "user", Content: "hello"}},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "answer", result.Content)
+		assert.Equal(t, 1, cachedSessionCount(mgr, "model"))
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	assert.Equal(t, 3, state.keyNegotiations, "evicted credentials must renegotiate")
+	require.Len(t, state.sessionIDs, 3)
+	assert.NotEqual(t, state.sessionIDs[0], state.sessionIDs[1])
+	assert.Equal(t, state.sessionIDs[0], state.sessionIDs[2], "same key retains deterministic affinity after eviction")
+}
+
+// TestManagerAPIKeyPassthroughStreamCancellation verifies passthrough preserves caller cancellation and releases active streams.
+func TestManagerAPIKeyPassthroughStreamCancellation(t *testing.T) {
+	t.Setenv(gatewayExtraHeadersEnv, "")
+	state := newHTTPRecoveryTestServer(t)
+	canceled := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "Bearer caller-key", r.Header.Get("Authorization"))
+		var req dashScopeGatewayHTTPRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		if req.Input["action"] == "key_negotiation" {
+			state.handleKeyNegotiation(w, r, req)
+			return
+		}
+		state.recordInferenceRequest(r, req)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		close(canceled)
+	}))
+	defer server.Close()
+	mgr := newSessionManagerForTest(t, server.URL, state, func(m *SessionManager) { m.apiKeyPassthrough = true })
+	defer mgr.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	result, err := mgr.Chat(ctx, "model", http.Header{"Authorization": {"Bearer caller-key"}}, &ChatCompletionRequest{
+		Messages: []Message{{Role: "user", Content: "hello"}}, Stream: true,
+	})
+	require.NoError(t, err)
+	cancel()
+	select {
+	case <-result.streamDone:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "stream did not stop after cancellation")
+	}
+	assert.ErrorIs(t, result.Error, context.Canceled)
+	select {
+	case <-canceled:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "gateway request was not canceled")
+	}
+}
+
+// TestManagerFixedAPIKeyIgnoresIncomingAuthorization preserves the default single-credential behavior.
+func TestManagerFixedAPIKeyIgnoresIncomingAuthorization(t *testing.T) {
+	t.Setenv(gatewayExtraHeadersEnv, "")
+	state := newHTTPRecoveryTestServer(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "Bearer test-api-key", r.Header.Get("Authorization"))
+		var req dashScopeGatewayHTTPRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		if req.Input["action"] == "key_negotiation" {
+			state.handleKeyNegotiation(w, r, req)
+		} else {
+			key := state.recordInferenceRequest(r, req)
+			state.writeNonStreamInference(w, key, "answer")
+		}
+	}))
+	defer server.Close()
+	mgr := newSessionManagerForTest(t, server.URL, state, nil)
+	defer mgr.Close()
+	for _, incoming := range []string{"Bearer user-A", "Basic unrelated"} {
+		h := http.Header{"Authorization": {incoming}}
+		h.Set("X-DashScope-CMaaS-Proxy-Affinity", "same")
+		result, err := mgr.Chat(context.Background(), "model", h, &ChatCompletionRequest{
+			Messages: []Message{{Role: "user", Content: "hello"}},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "answer", result.Content)
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	assert.Equal(t, 1, state.keyNegotiations)
+	assert.Equal(t, sessionIDFromBase("model\x00same"), state.sessionIDs[0])
+}
+
 func TestManagerChatReusesSessionForSameConversation(t *testing.T) {
 	state := newHTTPRecoveryTestServer(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -787,7 +1214,7 @@ func TestManagerRandomEscapeNegotiationFailureIsIsolated(t *testing.T) {
 	}
 	resultCh := make(chan result, 1)
 	go func() {
-		session, err := st.refreshSession(waiterCtx, mgr, base, "cmaas-random-b", &Session{ID: "cmaas-failed"})
+		session, err := st.refreshSession(waiterCtx, mgr, mgr.apiKey, base, "cmaas-random-b", &Session{ID: "cmaas-failed"})
 		resultCh <- result{session: session, err: err}
 	}()
 

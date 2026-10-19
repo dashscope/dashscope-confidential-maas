@@ -19,21 +19,27 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"fmt"
 	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/dashscope/dashscope-confidential-maas/pkg/attestation"
+	"github.com/dashscope/dashscope-confidential-maas/pkg/tdx"
 	"github.com/dashscope/dashscope-confidential-maas/pkg/utils"
 
 	"github.com/gorilla/websocket"
@@ -1312,7 +1318,7 @@ func TestExtractResponseContentWithBothReasoningFields(t *testing.T) {
 
 // TestWebSocketChatMutexSerializesCalls verifies that one WebSocket client allows only one active Chat lifecycle.
 func TestWebSocketChatMutexSerializesCalls(t *testing.T) {
-	transport := newWebSocketTransport(&Client{})
+	transport := newWebSocketTransport(&Client{}, nil)
 
 	transport.chatMu.Lock()
 	acquiredSecond := make(chan struct{})
@@ -1341,7 +1347,7 @@ func TestWebSocketChatMutexSerializesCalls(t *testing.T) {
 // TestWebSocketCloseWaitsForActiveChat verifies Close does not close a WebSocket session while Chat is active.
 func TestWebSocketCloseWaitsForActiveChat(t *testing.T) {
 	client := &Client{}
-	transport := newWebSocketTransport(client)
+	transport := newWebSocketTransport(client, nil)
 	client.transport = transport
 	transport.chatMu.Lock()
 	closed := make(chan error)
@@ -1392,7 +1398,7 @@ func TestWebSocketClientCloseUnblocksUnreadStream(t *testing.T) {
 				streamShutdown: streamShutdown,
 				cancelStreams:  cancelStreams,
 			}
-			transport := newWebSocketTransport(client)
+			transport := newWebSocketTransport(client, nil)
 			client.transport = transport
 			session := newWebSocketSession(clientConn, []byte("01234567890123456789012345678901"), nil, "task-unread-stream")
 			transport.current = session
@@ -1475,7 +1481,7 @@ func TestCloseSendsStopForReuseSession(t *testing.T) {
 	require.NoError(t, err)
 
 	client := &Client{reuseSession: true}
-	transport := newWebSocketTransport(client)
+	transport := newWebSocketTransport(client, nil)
 	client.transport = transport
 	transport.current = newWebSocketSession(conn, sessionKey, nil, "task-close")
 
@@ -1518,7 +1524,7 @@ func TestWebSocketNonStreamFailureWritesTransparencyReport(t *testing.T) {
 		reportWriter: newReportWriter(reportDir),
 		reuseSession: true,
 	}
-	transport := newWebSocketTransport(client)
+	transport := newWebSocketTransport(client, nil)
 	client.transport = transport
 	transport.current = newWebSocketSession(clientConn, []byte("01234567890123456789012345678901"), &AttestationResult{
 		VerifiedAt: time.Now(),
@@ -1569,7 +1575,7 @@ func TestWebSocketStreamFailureWritesTransparencyReport(t *testing.T) {
 		reportWriter: newReportWriter(reportDir),
 		reuseSession: true,
 	}
-	transport := newWebSocketTransport(client)
+	transport := newWebSocketTransport(client, nil)
 	client.transport = transport
 	transport.current = newWebSocketSession(clientConn, []byte("01234567890123456789012345678901"), &AttestationResult{
 		VerifiedAt: time.Now(),
@@ -1671,7 +1677,7 @@ func TestChatStreamHoldsLockUntilChunksClose(t *testing.T) {
 		model:        "test-model",
 		reuseSession: true,
 	}
-	transport := newWebSocketTransport(client)
+	transport := newWebSocketTransport(client, nil)
 	client.transport = transport
 	transport.current = newWebSocketSession(conn, sessionKey, nil, "task-1")
 
@@ -1818,7 +1824,7 @@ func TestChatStreamProcessesToolCallDeltaBeforeFinish(t *testing.T) {
 		model:        "test-model",
 		reuseSession: true,
 	}
-	transport := newWebSocketTransport(client)
+	transport := newWebSocketTransport(client, nil)
 	client.transport = transport
 	transport.current = newWebSocketSession(conn, sessionKey, nil, "task-1")
 
@@ -2111,4 +2117,141 @@ func reasoningTestGateway(t *testing.T, state *httpRecoveryTestServer, ws bool, 
 			}
 		}
 	})
+}
+
+// newGatewayProxy accepts CONNECT only and forwards to a fixed local test server.
+func newGatewayProxy(t *testing.T, target string, secure bool) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var connections atomic.Int32
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !assert.Equal(t, http.MethodConnect, r.Method) || !assert.Equal(t, target, r.Host) {
+			http.Error(w, "unexpected proxy request", http.StatusBadRequest)
+			return
+		}
+		assert.Empty(t, r.Header.Get("Authorization"), "gateway credentials must stay inside the tunnel")
+		assert.Equal(t, "Basic "+base64.StdEncoding.EncodeToString([]byte("proxy-user:proxy-password")), r.Header.Get("Proxy-Authorization"))
+		upstream, err := net.DialTimeout("tcp", target, time.Second)
+		if !assert.NoError(t, err) {
+			http.Error(w, "target unavailable", http.StatusBadGateway)
+			return
+		}
+		defer upstream.Close()
+		conn, buffered, err := w.(http.Hijacker).Hijack()
+		if !assert.NoError(t, err) {
+			return
+		}
+		defer conn.Close()
+		connections.Add(1)
+		_, _ = buffered.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
+		_ = buffered.Flush()
+		go func() {
+			_, _ = io.Copy(upstream, buffered)
+			_ = upstream.Close()
+		}()
+		_, _ = io.Copy(conn, upstream)
+	})
+	var server *httptest.Server
+	if secure {
+		server = httptest.NewTLSServer(handler)
+	} else {
+		server = httptest.NewServer(handler)
+	}
+	t.Cleanup(server.Close)
+	return server, &connections
+}
+
+func authenticatedProxyURL(t *testing.T, address string) string {
+	t.Helper()
+	parsed, err := url.Parse(address)
+	require.NoError(t, err)
+	parsed.User = url.UserPassword("proxy-user", "proxy-password")
+	return parsed.String()
+}
+
+func trustProxyTestServers(t *testing.T, servers ...*httptest.Server) {
+	t.Helper()
+	roots := x509.NewCertPool()
+	for _, server := range servers {
+		if server.TLS != nil {
+			roots.AddCert(server.Certificate())
+		}
+	}
+	original := http.DefaultTransport
+	transport := original.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{RootCAs: roots}
+	http.DefaultTransport = transport
+	t.Cleanup(func() {
+		transport.CloseIdleConnections()
+		http.DefaultTransport = original
+	})
+}
+
+// TestSDKProxyRejectsInvalidOptions verifies both public constructors fail before sending traffic.
+func TestSDKProxyRejectsInvalidOptions(t *testing.T) {
+	opts := Options{Endpoint: "https://example.com/api/v1/services", APIKey: "key", Model: "model", ProxyURL: "http://user:secret@%zz", DisableTransparencyReport: true}
+	_, err := NewClient(&opts)
+	require.ErrorContains(t, err, "ProxyURL")
+	assert.NotContains(t, err.Error(), "secret")
+	_, err = NewSessionManager(&SessionManagerOptions{Options: opts})
+	require.ErrorContains(t, err, "ProxyURL")
+	assert.NotContains(t, err.Error(), "secret")
+}
+
+// TestSDKProxyPCCSRouting verifies both SDK APIs pass the proxy into their actual TDX verification path.
+func TestSDKProxyPCCSRouting(t *testing.T) {
+	quote, err := os.ReadFile("../pkg/tdx/testdata/quote/tdx_quote_4.dat")
+	require.NoError(t, err)
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.True(t, strings.HasPrefix(r.URL.Path, "/sgx/certification/v4/"))
+		http.Error(w, "collateral unavailable", http.StatusBadRequest)
+	}))
+	defer origin.Close()
+	t.Setenv("PCCS_URL", origin.URL)
+	first, firstCount := newGatewayProxy(t, origin.Listener.Addr().String(), false)
+	second, secondCount := newGatewayProxy(t, origin.Listener.Addr().String(), false)
+	trustProxyTestServers(t, origin)
+	opts := Options{Endpoint: "https://gateway.invalid/api/v1/services", APIKey: "key", Model: "model", ProxyURL: authenticatedProxyURL(t, first.URL), DisableTransparencyReport: true}
+	client, err := NewClient(&opts)
+	require.NoError(t, err)
+	defer client.Close()
+	opts.ProxyURL = authenticatedProxyURL(t, second.URL)
+	manager, err := NewSessionManager(&SessionManagerOptions{Options: opts})
+	require.NoError(t, err)
+	defer manager.Close()
+	_, status := client.teeVerifiers["TDX"].(*tdxVerifier).quoteVerifier.VerifyQuote(quote)
+	assert.NotEqual(t, tdx.SGX_QL_SUCCESS, status)
+	_, status = manager.verifier.teeVerifiers["TDX"].(*tdxVerifier).quoteVerifier.VerifyQuote(quote)
+	assert.NotEqual(t, tdx.SGX_QL_SUCCESS, status)
+	assert.Equal(t, int32(1), firstCount.Load())
+	assert.Equal(t, int32(1), secondCount.Load())
+}
+
+// TestSDKProxyFailureDoesNotConnectDirectly verifies an unreachable explicit proxy never falls back to the origin.
+func TestSDKProxyFailureDoesNotConnectDirectly(t *testing.T) {
+	var hits atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) }))
+	defer origin.Close()
+	proxy := httptest.NewServer(http.NotFoundHandler())
+	proxy.Close()
+	opts := Options{Endpoint: origin.URL + "/api/v1/services", APIKey: "key", Model: "model", ProxyURL: proxy.URL, DisableTransparencyReport: true}
+	client, err := NewClient(&opts)
+	require.NoError(t, err)
+	defer client.Close()
+	manager, err := NewSessionManager(&SessionManagerOptions{Options: opts})
+	require.NoError(t, err)
+	defer manager.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	req := &ChatCompletionRequest{Messages: []Message{{Role: "user", Content: "hello"}}}
+	_, err = client.Chat(ctx, req)
+	assert.Error(t, err)
+	_, err = manager.Chat(ctx, "model", nil, req)
+	assert.Error(t, err)
+	opts.Endpoint = "ws" + strings.TrimPrefix(origin.URL, "http")
+	wsClient, err := NewClient(&opts)
+	require.NoError(t, err)
+	defer wsClient.Close()
+	_, err = wsClient.Chat(ctx, req)
+	assert.Error(t, err)
+	assert.Zero(t, hits.Load())
 }

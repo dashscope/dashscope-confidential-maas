@@ -100,10 +100,10 @@ type dashScopeGatewayHTTPErrorResponse struct {
 	LegacyRequestID string `json:"requestId,omitempty"`
 }
 
-func newHTTPTransport(client *Client) *httpTransport {
+func newHTTPTransport(client *Client, httpClient *http.Client) *httpTransport {
 	return &httpTransport{
 		client:             client,
-		http:               &http.Client{Timeout: time.Hour},
+		http:               httpClient,
 		negotiationTimeout: httpKeyNegotiationRequestTimeout,
 	}
 }
@@ -161,6 +161,9 @@ func httpCompletionForError(session *httpSession, err error) *ChatCompletion {
 
 func (t *httpTransport) Close() error {
 	t.activeStreams.Wait()
+	if t.http != nil && t.http.Transport != nil {
+		t.http.CloseIdleConnections()
+	}
 
 	t.mu.Lock()
 	session := t.current

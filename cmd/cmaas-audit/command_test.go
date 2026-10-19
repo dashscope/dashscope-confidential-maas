@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"github.com/dashscope/dashscope-confidential-maas/internal/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -40,7 +41,7 @@ import (
 // TestExampleReportLoadsCMAASRuntimeManifest verifies the checked-in example and its referenced material remain consistent.
 func TestExampleReportLoadsCMAASRuntimeManifest(t *testing.T) {
 	reportPath := filepath.Join("examples", "reports.jsonl")
-	rec, err := loadReportRecord(reportPath, "d0e30a62-68ee-92fd-9b5b-00646ec26f02")
+	rec, err := loadReportRecord(reportPath, "045a45bc-6023-9bed-97af-8026214d220e")
 
 	require.NoError(t, err)
 	manifest, err := manifestFromRecord(reportPath, rec)
@@ -50,7 +51,7 @@ func TestExampleReportLoadsCMAASRuntimeManifest(t *testing.T) {
 	require.True(t, ok)
 	value, err := measurement.StringValue()
 	require.NoError(t, err)
-	assert.Equal(t, "sha256:d42f6e1b2aafb59383d0892824aebf5e0a2e27dad989a3fb26552a6e77e4be46", value)
+	assert.Equal(t, "sha256:999eac05dd75e469cf716b411d865a1df7554dc24befd9e971beb33e15d2a866", value)
 }
 
 // TestAttestationVerifyUsesConfiguredPCCSURL verifies the audit flag controls TDX collateral retrieval.
@@ -66,7 +67,7 @@ func TestAttestationVerifyUsesConfiguredPCCSURL(t *testing.T) {
 	err := runWithIO([]string{
 		"attestation", "verify",
 		"--report", filepath.Join("examples", "reports.jsonl"),
-		"--request-id", "d0e30a62-68ee-92fd-9b5b-00646ec26f02",
+		"--request-id", "045a45bc-6023-9bed-97af-8026214d220e",
 		"--pccs-url", server.URL,
 	}, &out)
 
@@ -85,15 +86,18 @@ func TestTransparencyLogListShowsExampleEntries(t *testing.T) {
 	err := runWithIO([]string{
 		"transparency-log", "list",
 		"--report", filepath.Join("examples", "reports.jsonl"),
-		"--request-id", "d0e30a62-68ee-92fd-9b5b-00646ec26f02",
+		"--request-id", "045a45bc-6023-9bed-97af-8026214d220e",
 	}, &out)
 
 	require.NoError(t, err)
-	assert.Contains(t, out.String(), "Transparency log entries: 1")
+	assert.Contains(t, out.String(), "Transparency log entries: 2")
 	assert.Contains(t, out.String(), "Entry 1 (rekor-v1):")
 	assert.Contains(t, out.String(), "URL: https://rekor.sigstore.dev")
-	assert.Contains(t, out.String(), "log index: 2279770888")
-	assert.Contains(t, out.String(), "inclusion proof index: 2157866626")
+	assert.Contains(t, out.String(), "log index: 2907916344")
+	assert.Contains(t, out.String(), "inclusion proof index: 2786012082")
+	assert.Contains(t, out.String(), "Entry 2 (rekor-v1):")
+	assert.Contains(t, out.String(), "URL: https://rekor.openanolis.cn")
+	assert.Contains(t, out.String(), "log index: 17")
 	assert.NotContains(t, out.String(), "UNVERIFIED")
 }
 
@@ -139,7 +143,7 @@ func TestReleaseVerifyArtifactsContainerLayout(t *testing.T) {
 	manifestBytes, blobs := testOCIImageManifest(t)
 	imagePath, digest := writeOCIImageLayout(t, manifestBytes, blobs)
 	reportPath := writeReportWithMeasurements(t, "req-1", map[string]string{
-		supportedContainerArtifactKey: digest,
+		transparency.MeasurementTypeCMAASRuntime: digest,
 	})
 
 	var out bytes.Buffer
@@ -147,19 +151,20 @@ func TestReleaseVerifyArtifactsContainerLayout(t *testing.T) {
 		"release", "verify-artifacts",
 		"--request-id", "req-1",
 		"--report", reportPath,
-		"--artifact", supportedContainerArtifactKey + "=" + imagePath,
+		"--artifact", transparency.MeasurementTypeCMAASRuntime + "=" + imagePath,
 	}, &out)
 
 	require.NoError(t, err)
 	assert.Contains(t, out.String(), "Request ID: req-1")
 	assert.Contains(t, out.String(), "Checks:")
-	assert.Contains(t, out.String(), "[*] "+supportedContainerArtifactKey+" artifact verify: PASS")
-	assert.Contains(t, out.String(), "verifier: oci_image_archive_integrity")
+	assert.Contains(t, out.String(), "[*] "+transparency.MeasurementTypeCMAASRuntime+" artifact verify: PASS")
+	assert.Contains(t, out.String(), "verifier: oci_image")
 	assert.Contains(t, out.String(), "path: "+imagePath)
-	assert.Contains(t, out.String(), "release manifest digest: "+digest)
-	assert.Contains(t, out.String(), "computed image manifest digest: "+digest)
-	assert.Contains(t, out.String(), "OCI config blob check: size and sha256 match descriptor")
-	assert.Contains(t, out.String(), "OCI layer blob check: 1 blobs; size and sha256 match descriptors")
+	assert.Contains(t, out.String(), "reference measurement (OCI digest): "+digest)
+	assert.Contains(t, out.String(), "recomputed measurement:             "+digest)
+	assert.Contains(t, out.String(), "root object:                        image manifest (referenced by index.json)")
+	assert.Contains(t, out.String(), "blob checks:                        descriptor sizes and SHA-256 digests verified")
+	assert.Contains(t, out.String(), "verified content:                   indexes: 0, manifests: 1, configs: 1, layers: 1")
 	assert.True(t, strings.HasSuffix(strings.TrimSpace(out.String()), "Release artifacts verify: PASS"))
 }
 
@@ -170,7 +175,7 @@ func TestReleaseVerifyArtifactsContainerArchive(t *testing.T) {
 	manifestPath := writeManifest(t, &transparency.ReleaseManifest{
 		SchemaVersion: transparency.ReleaseManifestSchemaVersion,
 		Measurements: []transparency.Measurement{
-			transparency.NewStringMeasurement(supportedContainerArtifactKey, digest),
+			transparency.NewStringMeasurement(transparency.MeasurementTypeCMAASRuntime, digest),
 		},
 	})
 
@@ -178,19 +183,95 @@ func TestReleaseVerifyArtifactsContainerArchive(t *testing.T) {
 	err := runWithIO([]string{
 		"release", "verify-artifacts",
 		"--manifest", manifestPath,
-		"--artifact", supportedContainerArtifactKey + "=" + imagePath,
+		"--artifact", transparency.MeasurementTypeCMAASRuntime + "=" + imagePath,
 	}, &out)
 
 	require.NoError(t, err)
 	assert.Contains(t, out.String(), "Manifest: "+displayPath(manifestPath))
 	assert.Contains(t, out.String(), "Checks:")
-	assert.Contains(t, out.String(), "[*] "+supportedContainerArtifactKey+" artifact verify: PASS")
+	assert.Contains(t, out.String(), "[*] "+transparency.MeasurementTypeCMAASRuntime+" artifact verify: PASS")
 	assert.Contains(t, out.String(), "path: "+imagePath)
-	assert.Contains(t, out.String(), "format: oci-archive")
-	assert.Contains(t, out.String(), "OCI index descriptor digest: "+digest)
-	assert.Contains(t, out.String(), "computed image manifest digest: "+digest)
-	assert.Contains(t, out.String(), "OCI layer blob check: 1 blobs; size and sha256 match descriptors")
+	assert.Contains(t, out.String(), "format:                             oci-archive")
+	assert.Contains(t, out.String(), "root object:                        image manifest (referenced by index.json)")
+	assert.Contains(t, out.String(), "verified content:                   indexes: 0, manifests: 1, configs: 1, layers: 1")
 	assert.True(t, strings.HasSuffix(strings.TrimSpace(out.String()), "Release artifacts verify: PASS"))
+}
+
+// TestReleaseVerifyArtifactsMultiArchArchive verifies the measured image index and every platform image are checked.
+func TestReleaseVerifyArtifactsMultiArchArchive(t *testing.T) {
+	for _, nestedIndex := range []bool{false, true} {
+		t.Run(fmt.Sprintf("nested=%t", nestedIndex), func(t *testing.T) {
+			imagePath, digest, _ := writeOCIMultiArchArchive(t, false, nestedIndex)
+			manifestPath := writeManifest(t, &transparency.ReleaseManifest{
+				SchemaVersion: transparency.ReleaseManifestSchemaVersion,
+				Measurements: []transparency.Measurement{
+					transparency.NewStringMeasurement(transparency.MeasurementTypeCMAASRuntime, digest),
+				},
+			})
+
+			var out bytes.Buffer
+			err := runWithIO([]string{
+				"release", "verify-artifacts",
+				"--manifest", manifestPath,
+				"--artifact", transparency.MeasurementTypeCMAASRuntime + "=" + imagePath,
+			}, &out)
+
+			require.NoError(t, err)
+			rootObject := "image index (index.json)"
+			if nestedIndex {
+				rootObject = "image index (referenced by index.json)"
+			}
+			assert.Contains(t, out.String(), "root object:                        "+rootObject)
+			assert.Contains(t, out.String(), "reference measurement (OCI digest): "+digest)
+			assert.Contains(t, out.String(), "recomputed measurement:             "+digest)
+			assert.Contains(t, out.String(), "measurement check:                  release manifest == recomputed OCI digest")
+			assert.Contains(t, out.String(), "verified content:                   indexes: 1, manifests: 2, configs: 2, layers: 2")
+			assert.Contains(t, out.String(), "blob checks:                        descriptor sizes and SHA-256 digests verified")
+		})
+	}
+}
+
+// TestReleaseVerifyArtifactsMultiArchArchiveRejectsChildMismatch verifies validating an index includes every platform's referenced blobs.
+func TestReleaseVerifyArtifactsMultiArchArchiveRejectsChildMismatch(t *testing.T) {
+	imagePath, digest, _ := writeOCIMultiArchArchive(t, true, false)
+	manifestPath := writeManifest(t, &transparency.ReleaseManifest{
+		SchemaVersion: transparency.ReleaseManifestSchemaVersion,
+		Measurements: []transparency.Measurement{
+			transparency.NewStringMeasurement(transparency.MeasurementTypeCMAASRuntime, digest),
+		},
+	})
+
+	err := runWithIO([]string{
+		"release", "verify-artifacts",
+		"--manifest", manifestPath,
+		"--artifact", transparency.MeasurementTypeCMAASRuntime + "=" + imagePath,
+	}, io.Discard)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "layer 0 blob")
+	assert.Contains(t, err.Error(), "mismatch")
+}
+
+// TestReleaseVerifyArtifactsMultiArchPlatform verifies a platform manifest measurement selects and checks only that platform graph.
+func TestReleaseVerifyArtifactsMultiArchPlatform(t *testing.T) {
+	imagePath, _, platformDigests := writeOCIMultiArchArchive(t, true, false)
+	manifestPath := writeManifest(t, &transparency.ReleaseManifest{
+		SchemaVersion: transparency.ReleaseManifestSchemaVersion,
+		Measurements: []transparency.Measurement{
+			transparency.NewStringMeasurement(transparency.MeasurementTypeCMAASRuntime, platformDigests["amd64"]),
+		},
+	})
+
+	var out bytes.Buffer
+	err := runWithIO([]string{
+		"release", "verify-artifacts",
+		"--manifest", manifestPath,
+		"--artifact", transparency.MeasurementTypeCMAASRuntime + "=" + imagePath,
+	}, &out)
+
+	require.NoError(t, err)
+	assert.Contains(t, out.String(), "root object:                        image manifest (referenced by index.json)")
+	assert.Contains(t, out.String(), "verified content:                   indexes: 0, manifests: 1, configs: 1, layers: 1")
 }
 
 // TestReleaseVerifyArtifactsRejectsLayerBlobMismatch verifies manifest layer blob digests are actually recomputed.
@@ -207,7 +288,7 @@ func TestReleaseVerifyArtifactsRejectsLayerBlobMismatch(t *testing.T) {
 	blobs[layerDigest] = []byte("layer bl0b")
 	imagePath, digest := writeOCIImageLayout(t, manifestBytes, blobs)
 	reportPath := writeReportWithMeasurements(t, "req-1", map[string]string{
-		supportedContainerArtifactKey: digest,
+		transparency.MeasurementTypeCMAASRuntime: digest,
 	})
 
 	var out bytes.Buffer
@@ -215,12 +296,44 @@ func TestReleaseVerifyArtifactsRejectsLayerBlobMismatch(t *testing.T) {
 		"release", "verify-artifacts",
 		"--request-id", "req-1",
 		"--report", reportPath,
-		"--artifact", supportedContainerArtifactKey + "=" + imagePath,
+		"--artifact", transparency.MeasurementTypeCMAASRuntime + "=" + imagePath,
 	}, &out)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "OCI layer 0 blob digest mismatch")
+	assert.Contains(t, err.Error(), "layer 0 blob digest mismatch")
 	assert.Contains(t, out.String(), "Release artifacts verify: FAIL")
+}
+
+func TestReleaseVerifyArtifactsRejectsManifestBlobMismatch(t *testing.T) {
+	// A matching descriptor must not produce PASS when the actual root blob has changed.
+	for _, changeSize := range []bool{false, true} {
+		t.Run(fmt.Sprintf("changed size=%t", changeSize), func(t *testing.T) {
+			manifestBytes, blobs := testOCIImageManifest(t)
+			imagePath, digest := writeOCIImageLayout(t, manifestBytes, blobs)
+			blobName, err := ociBlobName(digest)
+			require.NoError(t, err)
+			corrupted := append([]byte(nil), manifestBytes...)
+			corrupted[0] ^= 1
+			want := "blob digest mismatch"
+			if changeSize {
+				corrupted = append(corrupted, '\n')
+				want = "blob size mismatch"
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(imagePath, blobName), corrupted, 0600))
+			reportPath := writeReportWithMeasurements(t, "req-1", map[string]string{
+				transparency.MeasurementTypeCMAASRuntime: digest,
+			})
+			var out bytes.Buffer
+			err = runWithIO([]string{
+				"release", "verify-artifacts", "--report", reportPath, "--request-id", "req-1",
+				"--artifact", transparency.MeasurementTypeCMAASRuntime + "=" + imagePath,
+			}, &out)
+			require.ErrorContains(t, err, want)
+			assert.Contains(t, out.String(), "Release artifacts verify: FAIL")
+			assert.NotContains(t, out.String(), "PASS")
+			assert.NotContains(t, out.String(), "recomputed measurement")
+		})
+	}
 }
 
 // TestReleaseVerifyArtifactsRequiresArtifact verifies a local artifact path is required.
@@ -228,7 +341,7 @@ func TestReleaseVerifyArtifactsRequiresArtifact(t *testing.T) {
 	manifestBytes, blobs := testOCIImageManifest(t)
 	imagePath, digest := writeOCIImageLayout(t, manifestBytes, blobs)
 	reportPath := writeReportWithMeasurements(t, "req-1", map[string]string{
-		supportedContainerArtifactKey: digest,
+		transparency.MeasurementTypeCMAASRuntime: digest,
 	})
 	_ = imagePath
 
@@ -244,13 +357,13 @@ func TestReleaseVerifyArtifactsRequiresArtifact(t *testing.T) {
 	assert.Contains(t, out.String(), "Release artifacts verify: FAIL")
 }
 
-// TestReleaseVerifyArtifactsRejectsUnsupportedKeys verifies the initial verifier is scoped to cmaas runtime.
+// TestReleaseVerifyArtifactsRejectsUnsupportedKeys verifies unknown artifact types are not accepted as local verifiers.
 func TestReleaseVerifyArtifactsRejectsUnsupportedKeys(t *testing.T) {
 	manifestBytes, blobs := testOCIImageManifest(t)
 	imagePath, digest := writeOCIImageLayout(t, manifestBytes, blobs)
 	reportPath := writeReportWithMeasurements(t, "req-1", map[string]string{
-		supportedContainerArtifactKey: digest,
-		"future.measurement":          strings.Repeat("b", 96),
+		transparency.MeasurementTypeCMAASRuntime: digest,
+		"future.measurement":                     strings.Repeat("b", 96),
 	})
 
 	var out bytes.Buffer
@@ -329,7 +442,7 @@ func TestPrintAttestationVerificationShowsAllChecks(t *testing.T) {
 			Replayed: strings.Repeat("b", 96),
 		}},
 		EventCount:   12,
-		Measurements: []string{supportedContainerArtifactKey},
+		Measurements: []string{transparency.MeasurementTypeCMAASRuntime},
 	})
 
 	lines := out.String()
@@ -524,7 +637,7 @@ func writeOCIImageLayout(t *testing.T, manifestBytes []byte, blobs map[string][]
 		require.NoError(t, os.WriteFile(filepath.Join(blobDir, hexValue), blob, 0600))
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "oci-layout"), []byte(`{"imageLayoutVersion":"1.0.0"}`), 0600))
-	writeOCIIndex(t, filepath.Join(dir, "index.json"), digest)
+	writeOCIIndex(t, filepath.Join(dir, "index.json"), digest, int64(len(manifestBytes)))
 	return dir, digest
 }
 
@@ -540,7 +653,7 @@ func writeOCIImageArchive(t *testing.T, manifestBytes []byte, blobs map[string][
 	digest := sha256Digest(manifestBytes)
 	_, hexValue, err := splitDigest(digest)
 	require.NoError(t, err)
-	indexBytes := ociIndexBytes(t, digest)
+	indexBytes := ociIndexBytes(t, digest, int64(len(manifestBytes)))
 
 	tw := tar.NewWriter(f)
 	writeTarFile(t, tw, "index.json", indexBytes)
@@ -555,12 +668,87 @@ func writeOCIImageArchive(t *testing.T, manifestBytes []byte, blobs map[string][
 	return path, digest
 }
 
-func writeOCIIndex(t *testing.T, path string, digest string) {
+func writeOCIMultiArchArchive(t *testing.T, corruptSecondLayer, nestedIndex bool) (string, string, map[string]string) {
 	t.Helper()
-	require.NoError(t, os.WriteFile(path, ociIndexBytes(t, digest), 0600))
+
+	allBlobs := map[string][]byte{}
+	descriptors := make([]map[string]any, 0, 2)
+	platformDigests := make(map[string]string, 2)
+	for _, architecture := range []string{"amd64", "arm64"} {
+		config := []byte(fmt.Sprintf(`{"architecture":%q,"os":"linux"}`, architecture))
+		layer := []byte("layer-" + architecture)
+		configDigest := sha256Digest(config)
+		layerDigest := sha256Digest(layer)
+		manifestBytes, err := json.Marshal(map[string]any{
+			"schemaVersion": 2,
+			"mediaType":     ociImageManifestMediaType,
+			"config": map[string]any{
+				"mediaType": "application/vnd.oci.image.config.v1+json",
+				"digest":    configDigest,
+				"size":      len(config),
+			},
+			"layers": []map[string]any{{
+				"mediaType": "application/vnd.oci.image.layer.v1.tar",
+				"digest":    layerDigest,
+				"size":      len(layer),
+			}},
+		})
+		require.NoError(t, err)
+		manifestDigest := sha256Digest(manifestBytes)
+		platformDigests[architecture] = manifestDigest
+		descriptors = append(descriptors, map[string]any{
+			"mediaType": ociImageManifestMediaType,
+			"digest":    manifestDigest,
+			"size":      len(manifestBytes),
+			"platform":  map[string]string{"architecture": architecture, "os": "linux"},
+		})
+		allBlobs[manifestDigest] = manifestBytes
+		allBlobs[configDigest] = config
+		allBlobs[layerDigest] = layer
+		if corruptSecondLayer && architecture == "arm64" {
+			allBlobs[layerDigest] = []byte("tampered-layer")
+		}
+	}
+	indexBytes, err := json.Marshal(map[string]any{
+		"schemaVersion": 2,
+		"mediaType":     ociImageIndexMediaType,
+		"manifests":     descriptors,
+	})
+	require.NoError(t, err)
+
+	indexDigest := sha256Digest(indexBytes)
+	if nestedIndex {
+		allBlobs[indexDigest] = indexBytes
+		indexBytes, err = json.Marshal(ociIndex{Manifests: []ociDescriptor{{
+			MediaType: ociImageIndexMediaType,
+			Digest:    indexDigest,
+			Size:      int64(len(indexBytes)),
+		}}})
+		require.NoError(t, err)
+	}
+
+	path := filepath.Join(t.TempDir(), "multiarch.oci.tar")
+	f, err := os.Create(path)
+	require.NoError(t, err)
+	tw := tar.NewWriter(f)
+	writeTarFile(t, tw, "index.json", indexBytes)
+	writeTarFile(t, tw, "oci-layout", []byte(`{"imageLayoutVersion":"1.0.0"}`))
+	for digest, blob := range allBlobs {
+		_, value, err := splitDigest(digest)
+		require.NoError(t, err)
+		writeTarFile(t, tw, "blobs/sha256/"+value, blob)
+	}
+	require.NoError(t, tw.Close())
+	require.NoError(t, f.Close())
+	return path, indexDigest, platformDigests
 }
 
-func ociIndexBytes(t *testing.T, digest string) []byte {
+func writeOCIIndex(t *testing.T, path string, digest string, size int64) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(path, ociIndexBytes(t, digest, size), 0600))
+}
+
+func ociIndexBytes(t *testing.T, digest string, size int64) []byte {
 	t.Helper()
 
 	data, err := json.Marshal(map[string]any{
@@ -568,7 +756,7 @@ func ociIndexBytes(t *testing.T, digest string) []byte {
 		"manifests": []map[string]any{{
 			"mediaType": "application/vnd.oci.image.manifest.v1+json",
 			"digest":    digest,
-			"size":      1,
+			"size":      size,
 		}},
 	})
 	require.NoError(t, err)

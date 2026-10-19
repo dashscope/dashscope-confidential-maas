@@ -16,12 +16,18 @@ package sdk
 
 import (
 	"context"
+	"crypto/x509"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
@@ -152,7 +158,7 @@ func TestDialWebSocketUsesAPIKeyAuthorization(t *testing.T) {
 	defer server.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
-	conn, err := dialWebSocket(context.Background(), wsURL, "api-key", nil)
+	conn, err := dialWebSocket(context.Background(), wsURL, "api-key", nil, nil)
 	require.NoError(t, err)
 	defer conn.Close()
 
@@ -176,7 +182,7 @@ func TestDialWebSocketExtraHeadersOverrideAuthorization(t *testing.T) {
 	conn, err := dialWebSocket(context.Background(), wsURL, "api-key", http.Header{
 		"Authorization": {"Bearer gateway-token"},
 		"X-Custom-Auth": {"credential"},
-	})
+	}, nil)
 	require.NoError(t, err)
 	defer conn.Close()
 
@@ -375,4 +381,185 @@ func TestSendFragmentedEnvelopeTooLargeError(t *testing.T) {
 	err := sendFragmented(session, req, []byte("A"))
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "encoded message too large")
+}
+
+// TestWebSocketProxyTunnel checks HTTP(S) proxy tunnels, TLS, authentication and WebSocket data.
+func TestWebSocketProxyTunnel(t *testing.T) {
+	for _, secureProxy := range []bool{false, true} {
+		for _, secureTarget := range []bool{false, true} {
+			t.Run(fmt.Sprintf("HTTPSProxy%tWSS%t", secureProxy, secureTarget), func(t *testing.T) {
+				origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					assert.Equal(t, "Bearer key", r.Header.Get("Authorization"))
+					assert.Empty(t, r.Header.Get("Proxy-Authorization"))
+					conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+					if !assert.NoError(t, err) {
+						return
+					}
+					defer conn.Close()
+					messageType, payload, err := conn.ReadMessage()
+					if assert.NoError(t, err) {
+						assert.NoError(t, conn.WriteMessage(messageType, payload))
+					}
+				}))
+				if secureTarget {
+					origin.EnableHTTP2 = true
+					origin.StartTLS()
+				} else {
+					origin.Start()
+				}
+				defer origin.Close()
+				proxy, count := newGatewayProxy(t, origin.Listener.Addr().String(), secureProxy)
+				trustProxyTestServers(t, origin, proxy)
+				http.DefaultTransport.(*http.Transport).TLSClientConfig.NextProtos = []string{"h2", "http/1.1"}
+				client, err := NewClient(&Options{
+					Endpoint: "ws" + strings.TrimPrefix(origin.URL, "http"), APIKey: "key", Model: "model",
+					ProxyURL: authenticatedProxyURL(t, proxy.URL), DisableTransparencyReport: true,
+				})
+				require.NoError(t, err)
+				defer client.Close()
+				transport := client.transport.(*webSocketTransport)
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				conn, err := dialWebSocket(ctx, client.endpoint, client.apiKey, nil, transport.proxyTransport)
+				require.NoError(t, err)
+				defer conn.Close()
+				require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+				require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("payload")))
+				_, payload, err := conn.ReadMessage()
+				require.NoError(t, err)
+				assert.Equal(t, "payload", string(payload))
+				assert.Equal(t, int32(1), count.Load())
+			})
+		}
+	}
+}
+
+// TestWebSocketProxyCancellation verifies cancellation interrupts a stalled CONNECT without a deadline.
+func TestWebSocketProxyCancellation(t *testing.T) {
+	connected := make(chan struct{})
+	release := make(chan struct{})
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodConnect, r.Method)
+		close(connected)
+		<-release
+	}))
+	defer proxy.Close()
+	defer close(release)
+	client, err := NewClient(&Options{
+		Endpoint: "ws://gateway.invalid", APIKey: "key", Model: "model",
+		ProxyURL: proxy.URL, DisableTransparencyReport: true,
+	})
+	require.NoError(t, err)
+	defer client.Close()
+	transport := client.transport.(*webSocketTransport)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		conn, err := dialWebSocket(ctx, client.endpoint, client.apiKey, nil, transport.proxyTransport)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		result <- err
+	}()
+	select {
+	case <-connected:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "proxy did not receive CONNECT")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "CONNECT did not stop after cancellation")
+	}
+}
+
+// TestWebSocketProxyAuthentication checks URL userinfo matches net/http authentication semantics.
+func TestWebSocketProxyAuthentication(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		user *url.Userinfo
+	}{
+		{"Anonymous", nil},
+		{"UsernameOnly", url.User("proxy-user")},
+		{"EmptyPassword", url.UserPassword("proxy-user", "")},
+		{"EscapedPassword", url.UserPassword("proxy user", "p@ss:/word")},
+	} {
+		for _, secure := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%sHTTPS%t", tc.name, secure), func(t *testing.T) {
+				var hits atomic.Int32
+				handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					hits.Add(1)
+					assert.Equal(t, http.MethodConnect, r.Method)
+					assert.Empty(t, r.Header.Get("Authorization"))
+					expected := ""
+					if tc.user != nil {
+						password, _ := tc.user.Password()
+						expected = "Basic " + base64.StdEncoding.EncodeToString([]byte(tc.user.Username()+":"+password))
+					}
+					assert.Equal(t, expected, r.Header.Get("Proxy-Authorization"))
+					http.Error(w, "test proxy rejects CONNECT", http.StatusBadGateway)
+				})
+				var proxy *httptest.Server
+				if secure {
+					proxy = httptest.NewTLSServer(handler)
+				} else {
+					proxy = httptest.NewServer(handler)
+				}
+				defer proxy.Close()
+				trustProxyTestServers(t, proxy)
+				proxyURL, err := url.Parse(proxy.URL)
+				require.NoError(t, err)
+				proxyURL.User = tc.user
+				client, err := NewClient(&Options{
+					Endpoint: "wss://gateway.invalid", APIKey: "key", Model: "model",
+					ProxyURL: proxyURL.String(), DisableTransparencyReport: true,
+				})
+				require.NoError(t, err)
+				defer client.Close()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				transport := client.transport.(*webSocketTransport)
+				conn, err := dialWebSocket(ctx, client.endpoint, client.apiKey, nil, transport.proxyTransport)
+				require.ErrorContains(t, err, "Bad Gateway")
+				assert.Nil(t, conn)
+				assert.Equal(t, int32(1), hits.Load())
+			})
+		}
+	}
+}
+
+// TestWebSocketProxyRejectsUntrustedTLS verifies proxy and target certificate failures stop the connection.
+func TestWebSocketProxyRejectsUntrustedTLS(t *testing.T) {
+	for _, secureProxy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("HTTPSProxy%t", secureProxy), func(t *testing.T) {
+			var hits atomic.Int32
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) })
+			var origin *httptest.Server
+			if secureProxy {
+				origin = httptest.NewServer(handler)
+			} else {
+				origin = httptest.NewTLSServer(handler)
+			}
+			defer origin.Close()
+			proxy, _ := newGatewayProxy(t, origin.Listener.Addr().String(), secureProxy)
+			trustProxyTestServers(t) // Empty trust roots reject either TLS peer.
+			client, err := NewClient(&Options{
+				Endpoint: "ws" + strings.TrimPrefix(origin.URL, "http"), APIKey: "key", Model: "model",
+				ProxyURL: authenticatedProxyURL(t, proxy.URL), DisableTransparencyReport: true,
+			})
+			require.NoError(t, err)
+			defer client.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			transport := client.transport.(*webSocketTransport)
+			conn, err := dialWebSocket(ctx, client.endpoint, client.apiKey, nil, transport.proxyTransport)
+			var certError x509.UnknownAuthorityError
+			require.ErrorAs(t, err, &certError)
+			assert.Nil(t, conn)
+			assert.Zero(t, hits.Load())
+		})
+	}
 }

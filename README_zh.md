@@ -22,7 +22,7 @@ CMaaS 客户端 SDK 将各类安全加固机制的复杂性抽象为简单易用
 
 - **SDK 库** (`sdk/`)：核心客户端实现，包含远程证明、验证与加密逻辑
 - **CLI 工具** (`cmd/cmaas-client/`)：演示 SDK 用法的命令行工具
-- **OpenAI 兼容代理** (`cmd/openai-proxy/`)：基于 SDK 的 HTTP 服务，对外暴露 `/v1/chat/completions`，使现有的 OpenAI 客户端（Python/JS SDK、vLLM 压测工具等）无需改动即可接入机密推理服务
+- **OpenAI 兼容代理** (`cmd/openai-proxy/`)：基于 SDK 的 HTTP 服务，对外暴露 `/v1/chat/completions` 和 `/v1/responses`，使现有的 OpenAI 客户端无需改动即可接入机密推理服务
 - **Anthropic 兼容代理** (`cmd/anthropic-proxy/`)：基于 SDK 的 HTTP 服务，对外暴露 `/v1/messages`，使 Anthropic SDK 和 Claude Code 仅需修改 `base_url` 即可接入机密推理服务
 - **审计工具** (`cmd/cmaas-audit/`)：用于离线验证本地透明度报告
 
@@ -165,6 +165,32 @@ fmt.Printf("TEE Type: %s\n", completion.Attestation.Bundle.TEEType)
 
 更多用法可参考独立示例：[思考模式](examples/reasoning/main.go)和[工具调用](examples/streaming-tools/main.go)。
 
+#### 图片输入
+
+两套 API 均支持通过 `Message.ContentParts` 发送图文消息，需使用支持图片输入的模型。图片以 Base64 Data URL 传入，目前不支持直接传入公网 URL。以下以 JPEG 图片为例：
+
+```go
+imageBytes, err := os.ReadFile("image.jpg")
+if err != nil {
+    return err
+}
+dataURL := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(imageBytes)
+
+completion, err := client.Chat(context.Background(), &sdk.ChatCompletionRequest{
+    Messages: []sdk.Message{{
+        Role: "user",
+        ContentParts: []sdk.ContentPart{
+            {Type: "text", Text: "Describe this image."},
+            {Type: "image_url", ImageURL: &sdk.ImageURL{URL: dataURL}},
+        },
+    }},
+})
+if err != nil {
+    return err
+}
+fmt.Println(completion.Content)
+```
+
 #### SDK 配置项
 
 以下为 `Options` 的常用配置。`Client` 直接使用 `Options`；`SessionManager` 通过 `SessionManagerOptions.Options` 设置相同的网关、安全验证与审计配置。`Model` 仅由 `Client` 在初始化时设置，`SessionManager` 的模型在每次 `Chat` 调用时指定。
@@ -174,14 +200,15 @@ type Options struct {
     Endpoint string     // 百炼网关 endpoint 地址（必填）
     APIKey   string     // 百炼 API Key（必填）
     Model    string     // 百炼上的模型名（Client API 必填）
+    ProxyURL string     // 网关与 PCCS 请求使用的可选 HTTP(S) 正向代理
 
     PubKeyCacheTTL           time.Duration // 服务端公钥缓存 TTL（默认 12h，-1 表示禁用）
     GatewayExtraHeaders      http.Header   // 访问百炼网关时附加的自定义 Header
 
     TransparencyLogs          []sdk.TransparencyLogConfig // 可信透明日志实例配置
     TransparencyReportDir     string                      // 审计报告目录（默认随操作系统而定）
-    DisableTransparencyReport bool                        // 关闭本地审计报告持久化
     NoPromptInTransparencyReport bool                     // 本地透明审计报告中不包含 prompt
+    DisableTransparencyReport bool                        // 关闭本地审计报告持久化
 
     AllowAttestationFallback bool // 允许远程证明失败时自动降级（默认 false）
 }
@@ -190,6 +217,8 @@ type Options struct {
 **字段详解**：
 
 - **`Endpoint`**：百炼网关 endpoint 地址。
+
+- **`ProxyURL`**：网关和 PCCS 请求使用的可选 HTTP(S) 正向代理。显式设置时覆盖环境代理配置，留空时沿用默认行为。
 
 - **`PubKeyCacheTTL`**：远程证明验证需要从 TEE 厂商拉取 collateral，并查询透明日志的 inclusion proof，可能引入显著时延。为降低开销，SDK 支持对已验证的服务端公钥进行缓存。在负载均衡部署中，客户端可能连接到多个后端节点，缓存机制可以显著加速对已验证节点的再次连接。如希望强制每次都执行完整验证，可将该值设为 `-1` 以禁用缓存。
 
@@ -253,6 +282,7 @@ bin/openai-proxy \
 提供的端点：
 
 - `POST /v1/chat/completions`  —— OpenAI Chat Completions（支持流式与非流式）
+- `POST /v1/responses` —— OpenAI Responses（支持流式与非流式）
 
 参数：
 
@@ -276,7 +306,9 @@ bin/openai-proxy \
 
 启动前需要在环境中设置 `DASHSCOPE_API_KEY`。
 
-`curl` 调用 chat 端点示例：
+##### OpenAI 兼容 Chat
+
+使用 `curl` 调用 chat completions 示例：
 
 ```bash
 curl http://localhost:8080/v1/chat/completions \
@@ -293,7 +325,7 @@ curl http://localhost:8080/v1/chat/completions \
   }'
 ```
 
-OpenAI Python SDK 调用 chat completions 示例：
+使用 OpenAI Python SDK 调用 chat completions 示例：
 
 ```python
 from openai import OpenAI
@@ -311,9 +343,55 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)
 ```
 
+**注意**：
+
+- Chat Completions 的图片输入使用 `image_url` 内容块，`image_url.url` 目前仅支持 Base64 Data URL，不支持公网 URL。
+
+##### OpenAI 兼容 Responses
+
+使用 `curl` 调用 responses 端点示例：
+
+```bash
+curl http://localhost:8080/v1/responses \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "<code>",
+    "instructions": "You are a helpful assistant.",
+    "input": "What is confidential computing?",
+    "temperature": 0.7,
+    "max_output_tokens": 128,
+    "store": false,
+    "stream": false
+  }'
+```
+
+使用 OpenAI Python SDK 调用 responses 示例：
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8080/v1", api_key="ignored")
+resp = client.responses.create(
+    model="<code>",
+    instructions="You are a helpful assistant.",
+    input="What is confidential computing?",
+    temperature=0.7,
+    max_output_tokens=128,
+    store=False,
+)
+print(resp.output_text)
+```
+
+**注意**：
+
+- Responses 的图片输入使用 `input_image` 内容块，`image_url` 目前仅支持 Base64 Data URL，不支持公网 URL。
+- Responses 仅支持无状态调用，不支持已存储的会话和后台执行相关参数（`previous_response_id`、`conversation`、`background`）。不支持联网搜索、代码执行等内置工具。
+
 #### Anthropic 兼容代理 (`cmd/anthropic-proxy/`)
 
 对外提供 Anthropic Messages API，使官方 Anthropic SDK 以及 Claude Code CLI 能够直接接入 CMaaS 后端。代理会把 Anthropic 协议翻译成 SDK 内部的 OpenAI 形态请求；同时把响应再翻译回 Anthropic 风格的流式事件（`message_start` / `content_block_*` / `message_delta` / `message_stop`）。
+
+图片输入通过 `image` 内容块传入图片，`source` 目前仅支持 Base64 图片数据（设置 `type="base64"`、`media_type` 和 `data`），不支持公网 URL。
 
 ```bash
 # 在代码库根目录执行
@@ -331,7 +409,7 @@ bin/anthropic-proxy \
 
 参数与 OpenAI 代理基本一致，同样需要在环境中设置 `DASHSCOPE_API_KEY`。
 
-`curl` 调用 messages 端点示例：
+使用 `curl` 调用 messages 端点示例：
 
 ```bash
 curl http://localhost:8080/v1/messages \
@@ -346,7 +424,7 @@ curl http://localhost:8080/v1/messages \
   }'
 ```
 
-Anthropic Python SDK 调用示例：
+使用 Anthropic Python SDK 调用示例：
 
 ```python
 import anthropic
