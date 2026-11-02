@@ -47,6 +47,7 @@ var modelPrefixRoutes = []struct {
 	{"qwen3.7-max", dashScopeTaskTextGeneration},
 	{"glm-5.1", dashScopeTaskTextGeneration},
 	{"glm-5.2", dashScopeTaskTextGeneration},
+	{"glm-5.3", dashScopeTaskTextGeneration},
 	{"deepseek-v3", dashScopeTaskTextGeneration},
 	{"deepseek-v3.2", dashScopeTaskTextGeneration},
 	{"deepseek-v4-pro", dashScopeTaskTextGeneration},
@@ -58,6 +59,8 @@ var modelPrefixRoutes = []struct {
 	{"qwen3.7", dashScopeTaskMultimodalGeneration},
 	{"kimi-k2.6", dashScopeTaskMultimodalGeneration},
 	{"minimax-m2.5", dashScopeTaskMultimodalGeneration},
+	{"glm-5.3-flash", dashScopeTaskMultimodalGeneration},
+	{"deepseek-v4.1-flash", dashScopeTaskMultimodalGeneration},
 }
 
 // routeForModel returns the DashScope routing tuple for the given model name.

@@ -36,12 +36,20 @@ func TestRouteForModel(t *testing.T) {
 		{"glm-5.1 with deployment prefix", "cmaas-glm-5.1", dashScopeTaskTextGeneration},
 		{"glm-5.2", "glm-5.2-chat", dashScopeTaskTextGeneration},
 		{"glm-5.2 with deployment prefix", "cmaas-glm-5.2", dashScopeTaskTextGeneration},
+		{"glm-5.3", "glm-5.3", dashScopeTaskTextGeneration},
+		{"glm-5.3 with deployment prefix", "cmaas-glm-5.3", dashScopeTaskTextGeneration},
 		{"deepseek-v3", "deepseek-v3", dashScopeTaskTextGeneration},
 		{"deepseek-v3.2 wins over deepseek-v3", "deepseek-v3.2-instruct", dashScopeTaskTextGeneration},
 		{"deepseek-v4-pro", "deepseek-v4-pro-001", dashScopeTaskTextGeneration},
 		{"deepseek-v4-flash", "deepseek-v4-flash", dashScopeTaskTextGeneration},
 
 		// Multimodal generation
+		{"glm-5.3-flash wins over glm-5.3", "glm-5.3-flash", dashScopeTaskMultimodalGeneration},
+		{"glm-5.3-flash with deployment prefix and suffix", "cmaas-glm-5.3-flash-001", dashScopeTaskMultimodalGeneration},
+		{"glm-5.3-flash case-insensitive", "GLM-5.3-Flash", dashScopeTaskMultimodalGeneration},
+		{"deepseek-v4.1-flash", "deepseek-v4.1-flash", dashScopeTaskMultimodalGeneration},
+		{"deepseek-v4.1-flash with deployment prefix and suffix", "cmaas-deepseek-v4.1-flash-001", dashScopeTaskMultimodalGeneration},
+		{"deepseek-v4.1-flash case-insensitive", "DeepSeek-V4.1-Flash", dashScopeTaskMultimodalGeneration},
 		{"qwen3.5 base", "qwen3.5-plus", dashScopeTaskMultimodalGeneration},
 		{"qwen3.5 with deployment prefix", "cmaas-qwen3.5", dashScopeTaskMultimodalGeneration},
 		{"qwen3.6 base", "qwen3.6-plus-397b", dashScopeTaskMultimodalGeneration},
@@ -51,6 +59,8 @@ func TestRouteForModel(t *testing.T) {
 		{"MiniMax-M2.5 case-insensitive", "MiniMax-M2.5-Vision", dashScopeTaskMultimodalGeneration},
 
 		// Unknown → text-generation fallback
+		{"deepseek-v4.1 base", "deepseek-v4.1", dashScopeTaskTextGeneration},
+		{"deepseek-v4.1-pro", "cmaas-deepseek-v4.1-pro", dashScopeTaskTextGeneration},
 		{"unknown model", "some-future-model-xyz", dashScopeTaskTextGeneration},
 		{"empty", "", dashScopeTaskTextGeneration},
 	}
@@ -87,6 +97,24 @@ func TestHTTPEndpointForRoute(t *testing.T) {
 			name:     "services root",
 			endpoint: "https://dashscope.aliyuncs.com/api/v1/services/",
 			route:    multimodalRoute,
+			want:     "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+		},
+		{
+			name:     "deepseek-v4.1-flash services route",
+			endpoint: "https://dashscope.aliyuncs.com/api/v1/services",
+			route:    routeForModel("cmaas-deepseek-v4.1-flash"),
+			want:     "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+		},
+		{
+			name:     "glm-5.3 services route",
+			endpoint: "https://dashscope.aliyuncs.com/api/v1/services",
+			route:    routeForModel("cmaas-glm-5.3"),
+			want:     "https://dashscope.aliyuncs.com/api/v1/services/aigc/text-generation/generation",
+		},
+		{
+			name:     "glm-5.3-flash services route",
+			endpoint: "https://dashscope.aliyuncs.com/api/v1/services",
+			route:    routeForModel("cmaas-glm-5.3-flash"),
 			want:     "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
 		},
 		{
