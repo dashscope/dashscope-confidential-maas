@@ -12,17 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package main
+package openai
 
 import (
 	"errors"
 	"fmt"
-	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"net/http"
 
-	"github.com/dashscope/dashscope-confidential-maas/sdk"
-
 	"github.com/google/uuid"
+
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
+	"github.com/dashscope/dashscope-confidential-maas/sdk"
 )
 
 // openAIErrorContract maps HTTP status to the stable OpenAI-compatible error

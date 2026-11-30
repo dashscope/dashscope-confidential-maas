@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package main
+package openai
 
 import (
 	"bytes"
@@ -22,8 +22,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/dashscope/dashscope-confidential-maas/cmd/openai-proxy/internal/responseapi"
 	"github.com/dashscope/dashscope-confidential-maas/internal/json"
+	"github.com/dashscope/dashscope-confidential-maas/internal/proxy/openai/responseapi"
 	"github.com/dashscope/dashscope-confidential-maas/pkg/utils"
 	"github.com/dashscope/dashscope-confidential-maas/sdk"
 )
@@ -213,7 +213,7 @@ func validateChatRequestSemantics(req *openAIChatRequest) error {
 				continue
 			}
 			field := fmt.Sprintf("messages[%d].content[%d].image_url.url", i, j)
-			if part.ImageURL == nil {
+			if part.ImageURL == nil || part.ImageURL.URL == "" {
 				return &requestFieldError{Field: field, Message: field + " is required"}
 			}
 			if _, _, err := utils.ParseImageDataURL(part.ImageURL.URL); err != nil {
@@ -348,7 +348,7 @@ func validateResponsesRequestSemantics(req *responseapi.ResponsesRequest, rawBod
 		return fieldErr
 	}
 	// Validate content parts before checking for empty input to preserve specific errors.
-	if fieldErr := validateResponsesInputContentTypes(req); fieldErr != nil {
+	if fieldErr := validateResponsesInputContent(req); fieldErr != nil {
 		return fieldErr
 	}
 	if responsesInputIsEmpty(req) {
@@ -468,6 +468,56 @@ func prepareResponsesChatRequest(req *responseapi.ResponsesRequest, converted *s
 		return fieldError(err)
 	}
 	converted.Messages = convertOpenAIMessagesToSDK(normalized)
+	return validateResponsesToolHistory(converted.Messages)
+}
+
+// Validate the final Chat history, including multi-call turns, before inference.
+// Incomplete/cancelled histories must be fixed by the caller, not by inventing
+// tool results or silently discarding calls in the proxy.
+func validateResponsesToolHistory(messages []sdk.Message) *requestFieldError {
+	pending := make(map[string]struct{})
+	var callOrder []string
+	missingOutputs := func() *requestFieldError {
+		var missing []string
+		for _, id := range callOrder {
+			if _, ok := pending[id]; ok {
+				missing = append(missing, id)
+			}
+		}
+		return &requestFieldError{
+			Field:   "input",
+			Message: "Invalid tool history: assistant tool calls must be followed by tool outputs for every call_id. Missing outputs for: " + singleQuotedList(missing) + ".",
+		}
+	}
+	for _, message := range messages {
+		if message.Role == "tool" {
+			if strings.TrimSpace(message.ToolCallID) == "" {
+				return &requestFieldError{Field: "input.call_id", Message: "Invalid tool history: tool output must have a non-empty call_id."}
+			}
+			if _, ok := pending[message.ToolCallID]; !ok {
+				return &requestFieldError{Field: "input.call_id", Message: fmt.Sprintf("Invalid tool history: tool output call_id '%s' has no matching pending tool call (or was already answered).", message.ToolCallID)}
+			}
+			delete(pending, message.ToolCallID)
+			continue
+		}
+		if len(pending) > 0 {
+			return missingOutputs()
+		}
+		callOrder = nil
+		for _, call := range message.ToolCalls {
+			if strings.TrimSpace(call.ID) == "" {
+				return &requestFieldError{Field: "input.call_id", Message: "Invalid tool history: tool call must have a non-empty call_id."}
+			}
+			if _, ok := pending[call.ID]; ok {
+				return &requestFieldError{Field: "input.call_id", Message: fmt.Sprintf("Invalid tool history: duplicate tool call call_id '%s' in one assistant turn.", call.ID)}
+			}
+			pending[call.ID] = struct{}{}
+			callOrder = append(callOrder, call.ID)
+		}
+	}
+	if len(pending) > 0 {
+		return missingOutputs()
+	}
 	return nil
 }
 
@@ -480,7 +530,6 @@ var responsesRoleContentTypes = map[string][]string{
 }
 
 // unsupportedResponsesBuiltinTools lists explicitly rejected built-in tools.
-// Other unrecognized declarations, including web_search, are ignored by the converter.
 var unsupportedResponsesBuiltinTools = map[string]bool{
 	"web_extractor":    true,
 	"code_interpreter": true,
@@ -506,6 +555,11 @@ func validateResponsesTools(req *responseapi.ResponsesRequest) *requestFieldErro
 		if unsupportedResponsesBuiltinTools[tool.Type] {
 			return &requestFieldError{Field: "tools.type", Message: fmt.Sprintf("Currently not support %s.", tool.Type)}
 		}
+		switch tool.Type {
+		case "function", "custom", "namespace", "web_search", "tool_search":
+		default:
+			return &requestFieldError{Field: "tools.type", Message: fmt.Sprintf("Invalid value: '%s' for 'tools.type'.", tool.Type)}
+		}
 		if tool.Type == "function" || tool.Type == "custom" || tool.Type == "namespace" {
 			name := tool.Name
 			if tool.Function != nil && tool.Function.Name != "" {
@@ -526,21 +580,23 @@ func validateResponsesTools(req *responseapi.ResponsesRequest) *requestFieldErro
 	return nil
 }
 
-// validateResponsesInputContentTypes checks typed message parts against role limits.
-func validateResponsesInputContentTypes(req *responseapi.ResponsesRequest) *requestFieldError {
+// validateResponsesInputContent checks typed parts and required image URLs before conversion.
+func validateResponsesInputContent(req *responseapi.ResponsesRequest) *requestFieldError {
 	if !req.Input.HasItems() {
 		return nil
 	}
 	for i := range req.Input.Items {
 		item := &req.Input.Items[i]
 		parts := item.Content
+		partsField := "content"
 		if item.Type == "function_call_output" || item.Type == "custom_tool_call_output" {
 			parts = item.Output.Parts
+			partsField = "output"
 		} else if item.Type != "" && item.Type != "message" {
 			continue
 		}
 		allowed, roleRestricted := responsesRoleContentTypes[item.Role]
-		for _, part := range parts {
+		for j, part := range parts {
 			// Reject files because their payload cannot be forwarded.
 			if part.Type == "input_file" {
 				return &requestFieldError{
@@ -548,12 +604,15 @@ func validateResponsesInputContentTypes(req *responseapi.ResponsesRequest) *requ
 					Message: "Currently not support input_file.",
 				}
 			}
-			if !roleRestricted || part.Type == "" || slices.Contains(allowed, part.Type) {
-				continue
+			if roleRestricted && part.Type != "" && !slices.Contains(allowed, part.Type) {
+				return &requestFieldError{
+					Field:   "input.content.type",
+					Message: fmt.Sprintf("Invalid content type: %s. Supported types for %s role are: %s.", part.Type, item.Role, singleQuotedList(allowed)),
+				}
 			}
-			return &requestFieldError{
-				Field:   "input.content.type",
-				Message: fmt.Sprintf("Invalid content type: %s. Supported types for %s role are: %s.", part.Type, item.Role, singleQuotedList(allowed)),
+			if part.Type == "input_image" && part.ImageURL == "" {
+				field := fmt.Sprintf("input[%d].%s[%d].image_url", i, partsField, j)
+				return &requestFieldError{Field: field, Message: fmt.Sprintf("Missing required parameter: '%s'", field)}
 			}
 		}
 	}

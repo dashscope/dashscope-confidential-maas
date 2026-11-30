@@ -12,20 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package main
+package openai
 
 import (
 	"context"
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
-	"github.com/dashscope/dashscope-confidential-maas/cmd/openai-proxy/internal/responseapi"
-	"github.com/dashscope/dashscope-confidential-maas/internal/json"
-	"github.com/dashscope/dashscope-confidential-maas/sdk"
-
 	"github.com/google/uuid"
+
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
+	"github.com/dashscope/dashscope-confidential-maas/internal/proxy/openai/responseapi"
+	"github.com/dashscope/dashscope-confidential-maas/sdk"
 )
 
 func (h *handler) responses(w http.ResponseWriter, r *http.Request) {
@@ -40,7 +41,7 @@ func (h *handler) responses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer r.Body.Close()
-	if debugEnabled {
+	if h.debug {
 		log.Printf("[DEBUG] proxy HTTP request method=%s request_uri=%q body_bytes=%d body=%q", r.Method, r.URL.RequestURI(), len(body), body)
 	}
 
@@ -86,17 +87,9 @@ func (h *handler) responses(w http.ResponseWriter, r *http.Request) {
 		writeSDKError(w, err, requestID)
 		return
 	}
-	backendRequestID := completion.TaskID
-	if !stream {
-		backendRequestID = completion.RequestID
-	}
-	if backendRequestID != "" {
-		respID = "resp_" + backendRequestID
-	}
-	log.Printf("[INFO] cmaas request mapped local_request_id=%q id=%s request_id=%s stream=%t", requestID, respID, backendRequestID, stream)
-
 	if stream {
-		if err := h.writeResponsesStream(w, completion, &respReq, respID, responseModel); err != nil {
+		respID, err = h.writeResponsesStream(w, completion, &respReq, respID, responseModel)
+		if err != nil {
 			cancel()
 			// Channel close synchronizes the final completion fields.
 			for range completion.Chunks {
@@ -104,6 +97,10 @@ func (h *handler) responses(w http.ResponseWriter, r *http.Request) {
 			log.Printf("[WARN] responses stream write failed id=%s request_id=%s error=%v", respID, completion.RequestID, err)
 		}
 	} else {
+		if completion.RequestID != "" {
+			respID = "resp_" + completion.RequestID
+		}
+		log.Printf("[INFO] cmaas request mapped local_request_id=%q id=%s request_id=%s stream=false", requestID, respID, completion.RequestID)
 		h.writeResponsesResult(w, completion, &respReq, respID, responseModel)
 	}
 	cached := sdk.CachedTokensFromUsage(completion.Usage)
@@ -123,11 +120,11 @@ func (h *handler) writeResponsesResult(w http.ResponseWriter, completion *sdk.Ch
 	}
 }
 
-func (h *handler) writeResponsesStream(w http.ResponseWriter, completion *sdk.ChatCompletion, req *responseapi.ResponsesRequest, respID, responseModel string) error {
+func (h *handler) writeResponsesStream(w http.ResponseWriter, completion *sdk.ChatCompletion, req *responseapi.ResponsesRequest, respID, responseModel string) (string, error) {
 	flusher, canFlush := w.(http.Flusher)
 	if !canFlush {
 		writeOpenAIError(w, http.StatusInternalServerError, "streaming not supported", "", "")
-		return fmt.Errorf("streaming not supported")
+		return respID, fmt.Errorf("streaming not supported")
 	}
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -150,17 +147,34 @@ func (h *handler) writeResponsesStream(w http.ResponseWriter, completion *sdk.Ch
 		return nil
 	}
 
+	// The first receive synchronizes the gateway ID with any SDK retry before output.
+	var chunk sdk.ChatCompletionChunk
+	var more bool
+	if completion.Chunks != nil {
+		chunk, more = <-completion.Chunks
+	}
+	gatewayID := completion.RequestID
+	if !more {
+		if errorID := sdk.RequestIDFromError(completion.Error); errorID != "" {
+			gatewayID = errorID
+		}
+	}
+	localID := strings.TrimPrefix(respID, "resp_")
+	if gatewayID != "" {
+		respID = "resp_" + gatewayID
+	}
+	log.Printf("[INFO] cmaas request mapped local_request_id=%q id=%s request_id=%s stream=true", localID, respID, gatewayID)
 	conv := responseapi.NewChatStreamConverter(respID, responseModel, req)
 	for _, ev := range conv.OnStart() {
 		if err := writeEvent(ev); err != nil {
-			return err
+			return respID, err
 		}
 	}
 
-	for chunk := range completion.Chunks {
+	for ; more; chunk, more = <-completion.Chunks {
 		for _, ev := range conv.OnDelta(&chunk, responsesLogprobs(chunk.Logprobs, req.TopLogprobs)) {
 			if err := writeEvent(ev); err != nil {
-				return err
+				return respID, err
 			}
 		}
 	}
@@ -171,10 +185,10 @@ func (h *handler) writeResponsesStream(w http.ResponseWriter, completion *sdk.Ch
 
 		for _, ev := range conv.OnError(errType, code, msg) {
 			if err := writeEvent(ev); err != nil {
-				return err
+				return respID, err
 			}
 		}
-		return nil
+		return respID, nil
 	}
 
 	conv.OnFinish(completion.FinishReason)
@@ -183,10 +197,10 @@ func (h *handler) writeResponsesStream(w http.ResponseWriter, completion *sdk.Ch
 
 	for _, ev := range conv.OnDone() {
 		if err := writeEvent(ev); err != nil {
-			return err
+			return respID, err
 		}
 	}
-	return nil
+	return respID, nil
 }
 
 // responsesLogprobs reuses Chat normalization and selects the content token

@@ -8,6 +8,7 @@ BIN_DIR ?= ./bin
 OUT_CLIENT ?= $(BIN_DIR)/cmaas-client
 OUT_OPENAI_PROXY ?= $(BIN_DIR)/openai-proxy
 OUT_ANTHROPIC_PROXY ?= $(BIN_DIR)/anthropic-proxy
+OUT_CMAAS_API_PROXY ?= $(BIN_DIR)/cmaas-api-proxy
 OUT_CMAAS_AUDIT ?= $(BIN_DIR)/cmaas-audit
 
 # Environment detection
@@ -37,19 +38,21 @@ export GOOS GOARCH CGO_ENABLED SOURCE_DATE_EPOCH
 GOFLAGS := -trimpath -buildvcs=false
 LDFLAGS := -s -w -buildid= -X 'main.buildTime=$(SOURCE_DATE_EPOCH)'
 
-.PHONY: all build proxies client openai-proxy anthropic-proxy cmaas-audit clean test
+.PHONY: all build proxies client openai-proxy anthropic-proxy cmaas-api-proxy cmaas-audit clean test
 
 all: build
 
-build: client openai-proxy anthropic-proxy cmaas-audit
+build: client openai-proxy anthropic-proxy cmaas-api-proxy cmaas-audit
 
-proxies: openai-proxy anthropic-proxy
+proxies: openai-proxy anthropic-proxy cmaas-api-proxy
 
 client: $(OUT_CLIENT)
 
 openai-proxy: $(OUT_OPENAI_PROXY)
 
 anthropic-proxy: $(OUT_ANTHROPIC_PROXY)
+
+cmaas-api-proxy: $(OUT_CMAAS_API_PROXY)
 
 cmaas-audit: $(OUT_CMAAS_AUDIT)
 
@@ -65,6 +68,10 @@ $(OUT_ANTHROPIC_PROXY): go.mod $(shell find . -name '*.go')
 	@mkdir -p $(@D)
 	$(GO) build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o $@ ./cmd/anthropic-proxy
 
+$(OUT_CMAAS_API_PROXY): go.mod $(shell find . -name '*.go')
+	@mkdir -p $(@D)
+	$(GO) build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o $@ ./cmd/cmaas-api-proxy
+
 $(OUT_CMAAS_AUDIT): go.mod $(shell find . -name '*.go')
 	@mkdir -p $(@D)
 	$(GO) build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o $@ ./cmd/cmaas-audit
@@ -73,4 +80,4 @@ test:
 	$(GO) test ./...
 
 clean:
-	@rm -rf $(OUT_CLIENT) $(OUT_OPENAI_PROXY) $(OUT_ANTHROPIC_PROXY) $(OUT_CMAAS_AUDIT)
+	@rm -rf $(OUT_CLIENT) $(OUT_OPENAI_PROXY) $(OUT_ANTHROPIC_PROXY) $(OUT_CMAAS_API_PROXY) $(OUT_CMAAS_AUDIT)

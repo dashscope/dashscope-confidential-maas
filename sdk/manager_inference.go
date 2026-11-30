@@ -85,7 +85,7 @@ func managerCompletionForError(session *Session, err error) *ChatCompletion {
 }
 
 func (m *SessionManager) performInference(ctx context.Context, st *modelState, apiKey string, session *Session, req *ChatCompletionRequest) (*ChatCompletion, error) {
-	inferReq, err := buildInferenceRequest(ctx, session.Key, session.KeyID, st.model, st.route, req)
+	inferReq, err := buildInferenceRequest(ctx, m.multimodalEncryption, session.Key, session.KeyID, st.model, st.route, req)
 	if err != nil {
 		return nil, err
 	}
@@ -128,7 +128,7 @@ func (st *modelState) performInferenceStream(ctx context.Context, m *SessionMana
 
 	var httpResp *http.Response
 	currentSession, attemptsUsed, err := st.withRecovery(streamCtx, m, apiKey, base, session, func(s *Session, attempt int) error {
-		inferReq, buildErr := buildInferenceRequest(streamCtx, s.Key, s.KeyID, st.model, st.route, inferReqSource)
+		inferReq, buildErr := buildInferenceRequest(streamCtx, m.multimodalEncryption, s.Key, s.KeyID, st.model, st.route, inferReqSource)
 		if buildErr != nil {
 			return buildErr
 		}
@@ -184,28 +184,24 @@ func (st *modelState) performInferenceStream(ctx context.Context, m *SessionMana
 				attempt++
 				currentSession = recovered
 				completion.Attestation = recovered.Attestation
-				inferReq, buildErr := buildInferenceRequest(streamCtx, currentSession.Key, currentSession.KeyID, st.model, st.route, inferReqSource)
+				inferReq, buildErr := buildInferenceRequest(streamCtx, m.multimodalEncryption, currentSession.Key, currentSession.KeyID, st.model, st.route, inferReqSource)
 				if buildErr != nil {
 					completion.Error = buildErr
 					return
 				}
 				var reopenErr error
 				httpResp, reopenErr = postDashScopeHTTPStream(streamCtx, m.httpClient, st.endpoint, apiKey, currentSession.ID, m.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(inferReq))
-				if reopenErr != nil {
-					reopenErr = decryptHTTPGatewayError(reopenErr, currentSession.Key)
-				}
 				if reopenErr == nil {
-					retryRequestID := dashScopeHTTPGatewayRequestID("", httpResp.Header)
-					if retryRequestID != "" {
-						completion.RequestID = retryRequestID
-					}
+					completion.RequestID = dashScopeHTTPGatewayRequestID("", httpResp.Header)
 					readErr = nil // reopened; continue with the new stream
 					break
 				}
+				reopenErr = decryptHTTPGatewayError(reopenErr, currentSession.Key)
+				completion.RequestID = RequestIDFromError(reopenErr)
 				// A failed reopen is this attempt's outcome: keep recovering
 				// while budget remains (nothing was delivered, so replay is
 				// safe) instead of aborting the stream early.
-				debugf("manager inference stream reopen failed model=%q session_id_hash=%q request_id=%q attempt=%d recoverable=%t error=%v", st.model, shortSessionID(currentSession.ID), RequestIDFromError(reopenErr), attempt, isRecoverableHTTPSessionError(reopenErr), reopenErr)
+				debugf("manager inference stream reopen failed model=%q session_id_hash=%q request_id=%q attempt=%d recoverable=%t error=%v", st.model, shortSessionID(currentSession.ID), completion.RequestID, attempt, isRecoverableHTTPSessionError(reopenErr), reopenErr)
 				readErr = reopenErr
 				retry = isRecoverableHTTPSessionError(reopenErr)
 			}

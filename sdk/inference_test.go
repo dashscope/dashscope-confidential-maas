@@ -22,6 +22,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/dashscope/dashscope-confidential-maas/pkg/utils"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -237,7 +239,7 @@ func TestEncryptOutboundMessagesEncryptsToolCallNameAndArguments(t *testing.T) {
 		}},
 	}}
 
-	encrypted, err := encryptOutboundMessages(context.Background(), messages, sessionKey)
+	encrypted, err := encryptOutboundMessages(context.Background(), cmaasMultimodalEncLegacy, messages, sessionKey)
 	require.NoError(t, err)
 	require.NotNil(t, encrypted[0].ToolCalls[0].Index)
 	assert.Equal(t, 2, *encrypted[0].ToolCalls[0].Index)
@@ -272,7 +274,7 @@ func TestEncryptOutboundMessagesEncryptsMultimodalContent(t *testing.T) {
 				},
 			}}
 
-			encrypted, err := encryptOutboundMessages(context.Background(), messages, sessionKey)
+			encrypted, err := encryptOutboundMessages(context.Background(), cmaasMultimodalEncLegacy, messages, sessionKey)
 			require.NoError(t, err)
 			require.Len(t, encrypted, 1)
 			require.Len(t, encrypted[0].ContentParts, 2)
@@ -307,7 +309,7 @@ func TestEncryptOutboundMessagesPreservesEmptyTextContentPart(t *testing.T) {
 		},
 	}}
 
-	encrypted, err := encryptOutboundMessages(context.Background(), messages, sessionKey)
+	encrypted, err := encryptOutboundMessages(context.Background(), cmaasMultimodalEncLegacy, messages, sessionKey)
 	require.NoError(t, err)
 	require.Len(t, encrypted, 1)
 	require.Len(t, encrypted[0].ContentParts, 2)
@@ -413,6 +415,8 @@ func TestInferenceUsageCompatibility(t *testing.T) {
 		{"VL", `"prompt_tokens_details":{"cached_tokens":32,"image_tokens":500},"input_tokens_details":{"image_tokens":500,"text_tokens":100},"image_tokens":500`, `{"cached_tokens":32,"image_tokens":500,"text_tokens":100}`},
 		{"CanonicalOnly", `"input_tokens_details":{"image_tokens":500,"text_tokens":100}`, `{"image_tokens":500,"text_tokens":100}`},
 		{"CanonicalPreferred", `"prompt_tokens_details":{"cached_tokens":32,"image_tokens":499},"input_tokens_details":{"image_tokens":500,"text_tokens":100}`, `{"cached_tokens":32,"image_tokens":500,"text_tokens":100}`},
+		{"ModalityMerge", `"prompt_tokens_details":{"cached_tokens":32,"image_tokens":20},"input_tokens_details":{"image_tokens":20,"text_tokens":580}`, `{"cached_tokens":32,"image_tokens":20,"text_tokens":580}`},
+		{"XDetails", `"input_tokens_details":{"cached_tokens":32},"x_details":[{"input_tokens":600,"output_tokens":2,"total_tokens":602,"input_tokens_details":{"image_tokens":500,"text_tokens":100},"output_tokens_details":{"text_tokens":1,"reasoning_tokens":1},"x_billing_type":"response_api"},{"input_tokens":0,"output_tokens":0,"total_tokens":0,"input_tokens_details":{"image_tokens":0},"x_billing_type":"response_api"}]`, `{"cached_tokens":32}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wireUsage := json.RawMessage(`{"input_tokens":600,"output_tokens":2,"total_tokens":602,"output_tokens_details":{"reasoning_tokens":1},` + tc.details + `}`)
@@ -429,10 +433,17 @@ func TestInferenceUsageCompatibility(t *testing.T) {
 			require.NoError(t, err)
 			assert.JSONEq(t, tc.expected, string(details))
 			var gatewayUsage struct {
-				InputTokensDetails map[string]interface{} `json:"input_tokens_details"`
+				InputTokensDetails map[string]interface{}   `json:"input_tokens_details"`
+				XDetails           []map[string]interface{} `json:"x_details"`
 			}
 			require.NoError(t, json.Unmarshal(wireUsage, &gatewayUsage))
 			assert.Equal(t, gatewayUsage.InputTokensDetails, usage.InputTokensDetails, "preserve gateway details separately from the legacy cache map")
+			assert.Equal(t, gatewayUsage.XDetails, usage.XDetails)
+			encodedUsage, err := json.Marshal(usage)
+			require.NoError(t, err)
+			var roundTrip TokenUsage
+			require.NoError(t, json.Unmarshal(encodedUsage, &roundTrip))
+			assert.Equal(t, usage.XDetails, roundTrip.XDetails)
 			completion := &ChatCompletion{}
 			chunks := make(chan ChatCompletionChunk, 1)
 			response := &DashScopeMessage{Payload: DashScopePayload{
@@ -614,7 +625,7 @@ func TestReasoningHistorySerializationAndEncryption(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(`{"role":"assistant","content":null,"reasoning_content":"先检查实现。\nThen call the tool.  ","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}`), &message))
 	assert.Equal(t, testReasoningHistory, message.ReasoningContent)
 	key := []byte("01234567890123456789012345678901")
-	encrypted, err := encryptOutboundMessages(context.Background(), []Message{message}, key)
+	encrypted, err := encryptOutboundMessages(context.Background(), cmaasMultimodalEncLegacy, []Message{message}, key)
 	require.NoError(t, err)
 	raw, err := json.Marshal(encrypted)
 	require.NoError(t, err)
@@ -648,7 +659,7 @@ func TestReasoningHistorySerializationAndEncryption(t *testing.T) {
 		assert.Equal(t, original, decoded)
 		assert.Equal(t, "history", decoded.ReasoningContent)
 	}
-	_, err = encryptOutboundMessages(context.Background(), []Message{{Role: "tool", ReasoningContent: "invalid"}}, key)
+	_, err = encryptOutboundMessages(context.Background(), cmaasMultimodalEncLegacy, []Message{{Role: "tool", ReasoningContent: "invalid"}}, key)
 	var validation *ValidationError
 	assert.ErrorAs(t, err, &validation)
 }
@@ -660,7 +671,7 @@ func TestEncryptOutboundMessagesAcceptsImageFormatsAndLargeInput(t *testing.T) {
 		t.Run(mediaType, func(t *testing.T) {
 			dataURL := "data:" + mediaType + ";base64,aGVsbG8="
 			messages := []Message{{Role: "user", ContentParts: []ContentPart{{Type: "image_url", ImageURL: &ImageURL{URL: dataURL}}}}}
-			encrypted, err := encryptOutboundMessages(context.Background(), messages, sessionKey)
+			encrypted, err := encryptOutboundMessages(context.Background(), cmaasMultimodalEncLegacy, messages, sessionKey)
 			require.NoError(t, err)
 			ciphertext := encrypted[0].ContentParts[0].ImageURL.URL
 			assert.NotContains(t, ciphertext, "data:image/")
@@ -673,63 +684,129 @@ func TestEncryptOutboundMessagesAcceptsImageFormatsAndLargeInput(t *testing.T) {
 	t.Run("AboveFormer20MiBLimit", func(t *testing.T) {
 		dataURL := "data:image/tiff;base64," + base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", 20*1024*1024+1)))
 		messages := []Message{{Role: "user", ContentParts: []ContentPart{{Type: "image_url", ImageURL: &ImageURL{URL: dataURL}}}}}
-		encrypted, err := encryptOutboundMessages(context.Background(), messages, sessionKey)
+		encrypted, err := encryptOutboundMessages(context.Background(), cmaasMultimodalEncLegacy, messages, sessionKey)
 		require.NoError(t, err)
 		plaintext, err := decryptContent(encrypted[0].ContentParts[0].ImageURL.URL, sessionKey)
 		require.NoError(t, err)
 		assert.True(t, dataURL == plaintext, "the full Data URL must survive encryption without truncation")
+		encrypted, err = encryptOutboundMessages(context.Background(), cmaasMultimodalEncV1, messages, sessionKey)
+		require.NoError(t, err)
+		object, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(encrypted[0].ContentParts[0].ImageURL.URL, utils.CmaasDataURLPrefix))
+		require.NoError(t, err)
+		mime, raw, err := utils.DecryptImage(object, sessionKey)
+		require.NoError(t, err)
+		assert.Equal(t, "image/tiff", mime)
+		assert.Equal(t, 20*1024*1024+1, len(raw))
+		assert.True(t, string(raw) == strings.Repeat("x", 20*1024*1024+1), "raw bytes must survive encryption without truncation")
 	})
 }
 
 // TestEncryptOutboundMessagesRejectsMalformedImageInput verifies image validation still fails before encryption.
 func TestEncryptOutboundMessagesRejectsMalformedImageInput(t *testing.T) {
-	for _, dataURL := range []string{
-		"data:image/png;base64,%%%",
-		"data:image/png;base64",
-		"data:image/png,hello",
-		"data:text/plain;base64,aGVsbG8=",
-		"data:image/;base64,aGVsbG8=",
-	} {
-		t.Run(dataURL, func(t *testing.T) {
-			messages := []Message{{Role: "user", ContentParts: []ContentPart{{Type: "image_url", ImageURL: &ImageURL{URL: dataURL}}}}}
-			encrypted, err := encryptOutboundMessages(context.Background(), messages, []byte("0123456789abcdef0123456789abcdef"))
-			var validationErr *ValidationError
-			require.ErrorAs(t, err, &validationErr)
-			assert.Nil(t, encrypted)
-		})
+	for _, encryptionMode := range []multimodalEncryptionMode{cmaasMultimodalEncLegacy, cmaasMultimodalEncV1} {
+		for _, dataURL := range []string{
+			"data:image/png;base64,%%%",
+			"data:image/png;base64",
+			"data:image/png,hello",
+			"data:text/plain;base64,aGVsbG8=",
+			"data:image/;base64,aGVsbG8=",
+		} {
+			t.Run(dataURL, func(t *testing.T) {
+				messages := []Message{{Role: "user", ContentParts: []ContentPart{{Type: "image_url", ImageURL: &ImageURL{URL: dataURL}}}}}
+				encrypted, err := encryptOutboundMessages(context.Background(), encryptionMode, messages, []byte("0123456789abcdef0123456789abcdef"))
+				var validationErr *ValidationError
+				require.ErrorAs(t, err, &validationErr)
+				assert.Nil(t, encrypted)
+			})
+		}
 	}
 }
 
 // TestEncryptOutboundMessagesRejectsRemoteImageInput verifies no URL or local path can reach a download path.
 func TestEncryptOutboundMessagesRejectsRemoteImageInput(t *testing.T) {
-	for _, input := range []string{"https://example.com/a.png", "http://example.com/a.png", "https://127.0.0.1/a.png", "file:///tmp/a.png", "/images/a.png", "data:image/png;base64,", "data:image/png;base64junk,aGVsbG8="} {
-		t.Run(input, func(t *testing.T) {
-			_, err := encryptContentParts(context.Background(), 0, []ContentPart{{Type: "image_url", ImageURL: &ImageURL{URL: input}}}, []byte("0123456789abcdef0123456789abcdef"))
-			require.Error(t, err)
-		})
+	for _, encryptionMode := range []multimodalEncryptionMode{cmaasMultimodalEncLegacy, cmaasMultimodalEncV1} {
+		for _, input := range []string{"https://example.com/a.png", "http://example.com/a.png", "https://127.0.0.1/a.png", "file:///tmp/a.png", "/images/a.png", "data:image/png;base64,", "data:image/png;base64junk,aGVsbG8="} {
+			t.Run(input, func(t *testing.T) {
+				_, err := encryptContentParts(context.Background(), encryptionMode, 0, []ContentPart{{Type: "image_url", ImageURL: &ImageURL{URL: input}}}, []byte("0123456789abcdef0123456789abcdef"))
+				require.Error(t, err)
+			})
+		}
 	}
 }
 
 // TestEncryptOutboundMessagesRejectsConflictingContent rejects unencrypted extra fields before building an outbound message.
 func TestEncryptOutboundMessagesRejectsConflictingContent(t *testing.T) {
-	for _, part := range []ContentPart{
-		{Type: "text", Text: "private-text", ImageURL: &ImageURL{URL: "data:image/png;base64,aGVsbG8="}},
-		{Type: "text", ImageURL: &ImageURL{}},
-		{Type: "image_url", Text: "private-text", ImageURL: &ImageURL{URL: "data:image/png;base64,aGVsbG8="}},
-		{Type: "image_url", Text: " ", ImageURL: &ImageURL{URL: "data:image/png;base64,aGVsbG8="}},
-	} {
-		t.Run(part.Type+part.Text, func(t *testing.T) {
-			for _, role := range []string{"user", "tool"} {
-				messages := []Message{{Role: role, ContentParts: []ContentPart{part}}}
-				encrypted, err := encryptOutboundMessages(context.Background(), messages, []byte("0123456789abcdef0123456789abcdef"))
-				var validationErr *ValidationError
-				require.ErrorAs(t, err, &validationErr)
-				assert.Nil(t, encrypted)
-				assert.Contains(t, err.Error(), "separate content parts")
-				assert.NotContains(t, err.Error(), "private-text")
-				assert.NotContains(t, err.Error(), "aGVsbG8=")
-				assert.Equal(t, part, messages[0].ContentParts[0])
-			}
-		})
+	for _, encryptionMode := range []multimodalEncryptionMode{cmaasMultimodalEncLegacy, cmaasMultimodalEncV1} {
+		for _, part := range []ContentPart{
+			{Type: "text", Text: "private-text", ImageURL: &ImageURL{URL: "data:image/png;base64,aGVsbG8="}},
+			{Type: "text", ImageURL: &ImageURL{}},
+			{Type: "image_url", Text: "private-text", ImageURL: &ImageURL{URL: "data:image/png;base64,aGVsbG8="}},
+			{Type: "image_url", Text: " ", ImageURL: &ImageURL{URL: "data:image/png;base64,aGVsbG8="}},
+		} {
+			t.Run(part.Type+part.Text, func(t *testing.T) {
+				for _, role := range []string{"user", "tool"} {
+					messages := []Message{{Role: role, ContentParts: []ContentPart{part}}}
+					encrypted, err := encryptOutboundMessages(context.Background(), encryptionMode, messages, []byte("0123456789abcdef0123456789abcdef"))
+					var validationErr *ValidationError
+					require.ErrorAs(t, err, &validationErr)
+					assert.Nil(t, encrypted)
+					assert.Contains(t, err.Error(), "separate content parts")
+					assert.NotContains(t, err.Error(), "private-text")
+					assert.NotContains(t, err.Error(), "aGVsbG8=")
+					assert.Equal(t, part, messages[0].ContentParts[0])
+				}
+			})
+		}
+	}
+}
+
+// TestBuildInferenceRequestMultimodalEncryption separates HTTP raw objects from unchanged WebSocket ciphertext.
+func TestBuildInferenceRequestMultimodalEncryption(t *testing.T) {
+	assert.Equal(t, "data:application/octet-stream;base64,", utils.CmaasDataURLPrefix)
+	key := []byte("0123456789abcdef0123456789abcdef")
+	original := "data:IMAGE/PNG;name=sample;base64,aGVs\r\nbG8="
+	request := &ChatCompletionRequest{Messages: []Message{{Role: "user", ContentParts: []ContentPart{
+		{Type: "text", Text: "describe"}, {Type: "image_url", ImageURL: &ImageURL{URL: original}},
+	}}}}
+	for _, encryptionMode := range []multimodalEncryptionMode{cmaasMultimodalEncLegacy, cmaasMultimodalEncV1} {
+		built, err := buildInferenceRequest(context.Background(), encryptionMode, key, "key-id", "model", modelRoute{}, request)
+		require.NoError(t, err)
+		messages := built.Payload.Input["messages"].([]Message)
+		text, err := decryptContent(messages[0].ContentParts[0].Text, key)
+		require.NoError(t, err)
+		assert.Equal(t, "describe", text)
+		encoded := messages[0].ContentParts[1].ImageURL.URL
+		if encryptionMode == cmaasMultimodalEncV1 {
+			require.True(t, strings.HasPrefix(encoded, utils.CmaasDataURLPrefix))
+			object, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(encoded, utils.CmaasDataURLPrefix))
+			require.NoError(t, err)
+			require.Greater(t, len(object), 21)
+			assert.Equal(t, "CMAASENC\x01", string(object[:9]))
+			rebuilt, err := buildInferenceRequest(context.Background(), encryptionMode, key, "key-id", "model", modelRoute{}, request)
+			require.NoError(t, err)
+			secondURL := rebuilt.Payload.Input["messages"].([]Message)[0].ContentParts[1].ImageURL.URL
+			secondObject, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(secondURL, utils.CmaasDataURLPrefix))
+			require.NoError(t, err)
+			require.Greater(t, len(secondObject), 21)
+			assert.NotEqual(t, object[9:21], secondObject[9:21], "each encryption must use a fresh GCM nonce")
+			media, data, err := utils.DecryptImage(object, key)
+			require.NoError(t, err)
+			assert.Equal(t, "image/png", media)
+			assert.Equal(t, "hello", string(data))
+			_, err = decryptContent(encoded, key)
+			assert.Error(t, err)
+		} else {
+			actual, err := decryptContent(encoded, key)
+			require.NoError(t, err)
+			assert.Equal(t, original, actual)
+		}
+		assert.Equal(t, original, request.Messages[0].ContentParts[1].ImageURL.URL)
+	}
+	_, err := buildInferenceRequest(context.Background(), multimodalEncryptionMode(255), key, "key-id", "model", modelRoute{}, request)
+	require.EqualError(t, err, "unsupported multimodal encryption mode: 255")
+	for _, raw := range []string{"https://example.com/image.png", "data:image/png;base64,%%%", "data:image/" + strings.Repeat("x", 65536) + ";base64,eA=="} {
+		_, err := encryptContentParts(context.Background(), cmaasMultimodalEncV1, 0, []ContentPart{{Type: "image_url", ImageURL: &ImageURL{URL: raw}}}, key)
+		var invalid *ValidationError
+		assert.ErrorAs(t, err, &invalid)
 	}
 }

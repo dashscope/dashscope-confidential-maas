@@ -593,6 +593,105 @@ func TestDecryptHTTPGatewayErrorPreservesMetadata(t *testing.T) {
 	assert.Equal(t, "req-http-400", apiErr.RequestID)
 }
 
+// TestReadStreamResponsePreservesHTTPErrorStatus covers unmarked gateway errors and event status precedence.
+func TestReadStreamResponsePreservesHTTPErrorStatus(t *testing.T) {
+	for _, status := range []int{400, 401, 403, 404, 413, 422, 429, 500} {
+		for _, prefix := range []string{"", "event:error\n", ":HTTP_STATUS/200\n"} {
+			t.Run(fmt.Sprintf("Status%dPrefix%q", status, prefix), func(t *testing.T) {
+				body := prefix + "data:{\"code\":\"UnknownGatewayCode\",\"message\":\"rejected\",\"request_id\":\"body-id\"}\n\n"
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream;charset=UTF-8")
+					w.Header().Set("X-Request-Id", "header-id")
+					w.WriteHeader(status)
+					_, _ = io.WriteString(w, body)
+				}))
+				defer server.Close()
+				resp, err := postDashScopeHTTPStream(context.Background(), server.Client(), server.URL, "key", "session", nil, &dashScopeGatewayHTTPRequest{})
+				require.NoError(t, err)
+				completion := &ChatCompletion{}
+				delivered := false
+				retry, err := readHTTPStreamResponse(context.Background(), resp, "session", nil, "key-id", completion, make(chan ChatCompletionChunk, 1), &delivered)
+				var apiErr *APIError
+				require.ErrorAs(t, err, &apiErr)
+				assert.Equal(t, status, apiErr.StatusCode)
+				assert.Equal(t, "UnknownGatewayCode", apiErr.Code)
+				assert.Equal(t, "rejected", apiErr.Message)
+				assert.Equal(t, "body-id", apiErr.RequestID)
+				assert.Equal(t, "body-id", completion.RequestID)
+				assert.False(t, retry)
+				assert.False(t, delivered)
+			})
+		}
+	}
+	for _, deliveredInitially := range []bool{false, true} {
+		t.Run(fmt.Sprintf("RecoveryDelivered%t", deliveredInitially), func(t *testing.T) {
+			body := "data:{\"code\":\"SessionKeyUnavailable\",\"message\":\"expired\",\"request_id\":\"error-id\"}\n\n"
+			for _, prefix := range []string{"", ":HTTP_STATUS/422\n"} {
+				completion := &ChatCompletion{RequestID: "stream-id"}
+				delivered := deliveredInitially
+				status := 422
+				if prefix != "" {
+					status = 400 // The explicit event error status takes precedence.
+				}
+				resp := &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(prefix + body))}
+				retry, err := readHTTPStreamResponse(context.Background(), resp, "session", nil, "key-id", completion, make(chan ChatCompletionChunk, 1), &delivered)
+				var apiErr *APIError
+				require.ErrorAs(t, err, &apiErr)
+				assert.Equal(t, 422, apiErr.StatusCode)
+				assert.Equal(t, !deliveredInitially, retry)
+				if deliveredInitially {
+					assert.Equal(t, "stream-id", completion.RequestID)
+				} else {
+					assert.Equal(t, "error-id", completion.RequestID)
+				}
+			}
+		})
+	}
+}
+
+// TestReadStreamResponseRejectsHTTPErrorWithoutPayload ensures terminal markers and EOF cannot hide HTTP errors.
+func TestReadStreamResponseRejectsHTTPErrorWithoutPayload(t *testing.T) {
+	for _, body := range []string{"", ":keepalive\n\n", "data:[DONE]\n\n"} {
+		t.Run(fmt.Sprintf("Body%q", body), func(t *testing.T) {
+			resp := &http.Response{StatusCode: 400, Header: http.Header{"X-Request-Id": {"header-id"}}, Body: io.NopCloser(strings.NewReader(body))}
+			delivered := false
+			retry, err := readHTTPStreamResponse(context.Background(), resp, "session", nil, "key-id", &ChatCompletion{}, make(chan ChatCompletionChunk, 1), &delivered)
+			var apiErr *APIError
+			require.ErrorAs(t, err, &apiErr)
+			assert.Equal(t, 400, apiErr.StatusCode)
+			assert.Equal(t, "header-id", apiErr.RequestID)
+			assert.Contains(t, apiErr.Message, "without an error payload")
+			assert.False(t, retry)
+		})
+	}
+}
+
+// TestReadStreamResponseDecryptsUnmarkedHTTPError preserves encrypted backend errors and recovery codes.
+func TestReadStreamResponseDecryptsUnmarkedHTTPError(t *testing.T) {
+	sessionKey := []byte("0123456789abcdef0123456789abcdef")
+	encrypted, err := encryptContent("backend rejected request", sessionKey)
+	require.NoError(t, err)
+	for _, code := range []string{"InvalidParameter", "UnprocessableEntity"} {
+		t.Run(code, func(t *testing.T) {
+			status := http.StatusBadRequest
+			if code == "UnprocessableEntity" {
+				status = http.StatusUnprocessableEntity
+			}
+			body := fmt.Sprintf("data:{\"code\":%q,\"message\":%q,\"request_id\":\"encrypted-id\"}\n\n", code, encryptedBackendErrorStatusPrefix+encrypted)
+			resp := &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}
+			delivered := false
+			retry, err := readHTTPStreamResponse(context.Background(), resp, "session", sessionKey, "key-id", &ChatCompletion{}, make(chan ChatCompletionChunk, 1), &delivered)
+			var apiErr *APIError
+			require.ErrorAs(t, err, &apiErr)
+			assert.Equal(t, status, apiErr.StatusCode)
+			assert.Equal(t, code, apiErr.Code)
+			assert.Equal(t, "backend rejected request", apiErr.Message)
+			assert.Equal(t, "encrypted-id", apiErr.RequestID)
+			assert.Equal(t, code == "UnprocessableEntity", retry)
+		})
+	}
+}
+
 func TestReadStreamResponseReturnsDecryptedGatewayError(t *testing.T) {
 	sessionKey := []byte("0123456789abcdef0123456789abcdef")
 	encrypted, err := encryptContent("max_tokens must be at least 1, got -10", sessionKey)
@@ -745,7 +844,14 @@ func TestReadStreamResponseAcceptsDoneEvent(t *testing.T) {
 // TestRecoverableHTTPSessionErrorsOnlyRetriesUnavailable verifies capacity pressure does not trigger renegotiation.
 func TestRecoverableHTTPSessionErrorsOnlyRetriesUnavailable(t *testing.T) {
 	assert.True(t, isRecoverableHTTPSessionError(&APIError{Code: sessionKeyUnavailableCode}))
-	assert.False(t, isRecoverableHTTPSessionError(&APIError{Code: "SessionKeyLimitExceeded"}))
+	for _, apiErr := range []*APIError{
+		{StatusCode: 429, Code: "SessionKeyLimitExceeded"},
+		{StatusCode: 400, Code: "InvalidParameter", Message: "Multimodal input is not supported on this model"},
+		{StatusCode: 413, Code: "RequestEntityTooLarge"},
+		{StatusCode: 502, Code: "InternalError"},
+	} {
+		assert.False(t, isRecoverableHTTPSessionError(apiErr))
+	}
 }
 
 // TestSDKProxyGatewayIsolation exercises real CONNECT tunnels, key negotiation,

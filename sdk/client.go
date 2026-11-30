@@ -58,12 +58,13 @@ type transparencyServiceID struct {
 
 // Client is the Model Studio CMaaS client for confidential inference.
 type Client struct {
-	endpoint            string
-	apiKey              string
-	model               string
-	route               modelRoute
-	reuseSession        bool
-	gatewayExtraHeaders http.Header
+	endpoint             string
+	apiKey               string
+	model                string
+	route                modelRoute
+	reuseSession         bool
+	gatewayExtraHeaders  http.Header
+	multimodalEncryption multimodalEncryptionMode
 
 	allowAttestationFallback     bool
 	noPromptInTransparencyReport bool
@@ -180,6 +181,10 @@ func NewClient(opts *Options) (*Client, error) {
 	}
 
 	streamShutdown, cancelStreams := context.WithCancel(context.Background())
+	multimodalEncryption := cmaasMultimodalEncV1
+	if opts.UseLegacyMultimodalEncryption {
+		multimodalEncryption = cmaasMultimodalEncLegacy
+	}
 	client := &Client{
 		endpoint:                     endpoint,
 		apiKey:                       opts.APIKey,
@@ -187,6 +192,7 @@ func NewClient(opts *Options) (*Client, error) {
 		route:                        route,
 		reuseSession:                 opts.ReuseSession,
 		gatewayExtraHeaders:          gatewayExtraHeaders,
+		multimodalEncryption:         multimodalEncryption,
 		allowAttestationFallback:     opts.AllowAttestationFallback,
 		noPromptInTransparencyReport: opts.NoPromptInTransparencyReport,
 		pubKeyCache:                  pubKeyCache,

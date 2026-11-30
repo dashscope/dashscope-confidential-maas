@@ -5,10 +5,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dashscope/dashscope-confidential-maas/sdk"
-
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/dashscope/dashscope-confidential-maas/sdk"
 )
 
 func TestResponseFromCompletionTextOnly(t *testing.T) {
@@ -258,7 +258,7 @@ func TestUsageFromSDKTokenDetails(t *testing.T) {
 		PromptTokens:            10,
 		CompletionTokens:        5,
 		TotalTokens:             15,
-		PromptTokensDetails:     map[string]interface{}{"cached_tokens": float64(7)},
+		PromptTokensDetails:     map[string]interface{}{"cached_tokens": float64(7), "image_tokens": float64(20)},
 		CompletionTokensDetails: map[string]interface{}{"reasoning_tokens": float64(3)},
 		ReasoningTokens:         &reasoning,
 	}
@@ -273,12 +273,47 @@ func TestUsageFromSDKTokenDetails(t *testing.T) {
 	if got.InputTokensDetails["cached_tokens"] != float64(7) {
 		t.Errorf("input_tokens_details.cached_tokens = %v, want 7", got.InputTokensDetails["cached_tokens"])
 	}
+	require.Len(t, got.XDetails, 1)
+	inputDetails := got.XDetails[0]["input_tokens_details"].(map[string]interface{})
+	assert.Equal(t, float64(20), inputDetails["image_tokens"])
+	assert.Equal(t, "response_api", got.XDetails[0]["x_billing_type"])
 	if got.OutputTokensDetails["reasoning_tokens"] != float64(3) {
 		t.Errorf("output_tokens_details.reasoning_tokens = %v, want 3", got.OutputTokensDetails["reasoning_tokens"])
 	}
 
 	assert.Equal(t, &ResponsesUsage{}, UsageFromSDK(&sdk.TokenUsage{}))
 	assert.Nil(t, UsageFromSDK(nil))
+}
+
+func TestUsageFromSDKCanonicalDetailsDoNotMutateSDK(t *testing.T) {
+	u := &sdk.TokenUsage{
+		PromptTokens:     600,
+		CompletionTokens: 2,
+		TotalTokens:      602,
+		PromptTokensDetails: map[string]interface{}{
+			"cached_tokens": 32,
+			"image_tokens":  499,
+		},
+		InputTokensDetails: map[string]interface{}{
+			"image_tokens": 500,
+			"text_tokens":  100,
+		},
+		CompletionTokensDetails: map[string]interface{}{
+			"text_tokens":      1,
+			"reasoning_tokens": 1,
+		},
+	}
+	before, err := json.Marshal(u)
+	require.NoError(t, err)
+	got := UsageFromSDK(u)
+	require.Len(t, got.XDetails, 1)
+	assert.Equal(t, map[string]interface{}{"cached_tokens": 32}, got.InputTokensDetails)
+	assert.Equal(t, map[string]interface{}{"reasoning_tokens": 1}, got.OutputTokensDetails)
+	assert.Equal(t, map[string]interface{}{"text_tokens": 100, "image_tokens": 500}, got.XDetails[0]["input_tokens_details"])
+	assert.Equal(t, 500, got.XDetails[0]["image_tokens"])
+	after, err := json.Marshal(u)
+	require.NoError(t, err)
+	assert.JSONEq(t, string(before), string(after))
 }
 
 // TestResponseFromCompletionReasoningTextAndToolCallAllPreserved checks all three output items.

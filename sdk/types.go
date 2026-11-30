@@ -261,13 +261,14 @@ func Bool(v bool) *bool        { return &v }
 
 // TokenUsage represents token usage statistics
 type TokenUsage struct {
-	PromptTokens            int                    `json:"input_tokens"`
-	CompletionTokens        int                    `json:"output_tokens"`
-	TotalTokens             int                    `json:"total_tokens"`
-	PromptTokensDetails     map[string]interface{} `json:"prompt_tokens_details,omitempty"`
-	InputTokensDetails      map[string]interface{} `json:"input_tokens_details,omitempty"`
-	CompletionTokensDetails map[string]interface{} `json:"output_tokens_details,omitempty"`
-	ReasoningTokens         *int                   `json:"-"` // normalized from output_tokens_details
+	PromptTokens            int                      `json:"input_tokens"`
+	CompletionTokens        int                      `json:"output_tokens"`
+	TotalTokens             int                      `json:"total_tokens"`
+	PromptTokensDetails     map[string]interface{}   `json:"prompt_tokens_details,omitempty"`
+	InputTokensDetails      map[string]interface{}   `json:"input_tokens_details,omitempty"`
+	CompletionTokensDetails map[string]interface{}   `json:"output_tokens_details,omitempty"`
+	XDetails                []map[string]interface{} `json:"x_details,omitempty"`
+	ReasoningTokens         *int                     `json:"-"` // normalized from output_tokens_details
 }
 
 // normalizeTokenDetails combines DashScope modality details with legacy prompt
@@ -473,6 +474,10 @@ type Options struct {
 	// It overrides environment rules, including NO_PROXY. Empty preserves the
 	// defaults: HTTP/PCCS use environment proxies; WebSocket connects directly.
 	ProxyURL string
+
+	// UseLegacyMultimodalEncryption uses legacy encrypted Data URLs for HTTP image input.
+	// By default, HTTP uses CMAASENC v1 with gateway media offload.
+	UseLegacyMultimodalEncryption bool
 
 	ReuseSession   bool          // Legacy transport compatibility option
 	PubKeyCacheTTL time.Duration // Public key cache TTL (default: 12h, -1 to disable cache)

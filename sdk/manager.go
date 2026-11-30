@@ -99,11 +99,12 @@ type Session struct {
 // request affinity (headers or head-hash), so the same conversation reuses
 // one session (and one backend node) across requests and across LRU evictions.
 type SessionManager struct {
-	baseEndpoint        string
-	apiKey              string
-	apiKeyPassthrough   bool
-	gatewayExtraHeaders http.Header
-	httpClient          *http.Client
+	baseEndpoint         string
+	apiKey               string
+	apiKeyPassthrough    bool
+	gatewayExtraHeaders  http.Header
+	multimodalEncryption multimodalEncryptionMode
+	httpClient           *http.Client
 
 	verifier                     *keyNegotiationVerifier
 	reportWriter                 *reportWriter
@@ -247,12 +248,17 @@ func NewSessionManager(opts *SessionManagerOptions) (*SessionManager, error) {
 	}
 
 	streamShutdown, cancelStreams := context.WithCancel(context.Background())
+	multimodalEncryption := cmaasMultimodalEncV1
+	if opts.UseLegacyMultimodalEncryption {
+		multimodalEncryption = cmaasMultimodalEncLegacy
+	}
 	return &SessionManager{
-		baseEndpoint:        opts.Endpoint,
-		apiKey:              apiKey,
-		apiKeyPassthrough:   opts.APIKeyPassthrough,
-		gatewayExtraHeaders: gatewayExtraHeaders,
-		httpClient:          httpClient,
+		baseEndpoint:         opts.Endpoint,
+		apiKey:               apiKey,
+		apiKeyPassthrough:    opts.APIKeyPassthrough,
+		gatewayExtraHeaders:  gatewayExtraHeaders,
+		multimodalEncryption: multimodalEncryption,
+		httpClient:           httpClient,
 		verifier: &keyNegotiationVerifier{
 			pubKeyCache: pubKeyCache,
 			teeVerifiers: map[string]teeVerifier{

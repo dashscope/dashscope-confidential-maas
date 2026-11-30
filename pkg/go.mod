@@ -9,7 +9,6 @@ require (
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/stretchr/testify v1.11.1
 	github.com/transparency-dev/merkle v0.0.2
-	golang.org/x/crypto v0.24.0
 )
 
 require (

@@ -5,10 +5,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dashscope/dashscope-confidential-maas/sdk"
-
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/dashscope/dashscope-confidential-maas/sdk"
 )
 
 func TestToolParametersPreserved(t *testing.T) {
@@ -283,10 +283,11 @@ func TestToolContextDisabledHistoryAliases(t *testing.T) {
 	req := parseRequest(t, `{"tools":[{"type":"function","name":"read"},{"type":"function","name":"files__read"},{"type":"function","name":"tool_search"}],"input":[{"type":"custom_tool_call","name":"read","call_id":"a","input":"x"},{"type":"function_call","name":"read","namespace":"files","call_id":"b","arguments":"{}"},{"type":"tool_search_call","execution":"client","call_id":"c","arguments":{}}]}`)
 	converted := RequestToSDK(&req)
 	require.Len(t, converted.Tools, 3)
-	require.Len(t, converted.Messages, 3)
+	require.Len(t, converted.Messages, 1)
+	require.Len(t, converted.Messages[0].ToolCalls, 3)
 	assert.Equal(t, "read_2", converted.Messages[0].ToolCalls[0].Function.Name)
-	assert.Equal(t, "files__read_2", converted.Messages[1].ToolCalls[0].Function.Name)
-	assert.Equal(t, "tool_search_2", converted.Messages[2].ToolCalls[0].Function.Name)
+	assert.Equal(t, "files__read_2", converted.Messages[0].ToolCalls[1].Function.Name)
+	assert.Equal(t, "tool_search_2", converted.Messages[0].ToolCalls[2].Function.Name)
 	for _, tool := range converted.Tools {
 		assert.NotContains(t, tool.Function.Name, "_2")
 	}

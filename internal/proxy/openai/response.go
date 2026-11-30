@@ -12,20 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package main
+package openai
 
 import (
 	"fmt"
-	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"log"
 	"net/http"
 	"reflect"
 	"sort"
 	"strings"
 
-	"github.com/dashscope/dashscope-confidential-maas/sdk"
-
 	"github.com/google/uuid"
+
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
+	"github.com/dashscope/dashscope-confidential-maas/sdk"
 )
 
 func (h *handler) writeResponse(w http.ResponseWriter, completion *sdk.ChatCompletion, id string, created int64, model string, toolChoiceNone, legacyMode, singleToolOnly bool, topLogprobsLimit *int) {

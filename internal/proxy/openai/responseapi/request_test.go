@@ -2,12 +2,13 @@ package responseapi
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
-
-	"github.com/dashscope/dashscope-confidential-maas/sdk"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/dashscope/dashscope-confidential-maas/sdk"
 )
 
 func strPtr(s string) *string { return &s }
@@ -385,6 +386,192 @@ func TestRequestToSDKReasoningHistoryRoundTrip(t *testing.T) {
 	assert.Equal(t, "read", got.Messages[0].ToolCalls[0].Function.Name)
 	assert.Empty(t, got.Messages[1].ReasoningContent)
 	assert.Equal(t, "call_1", got.Messages[1].ToolCallID)
+}
+
+func TestRequestToSDKParallelToolHistoryRoundTrip(t *testing.T) {
+	// Replaying our own output must reconstruct one assistant tool-call turn.
+	calls := []sdk.ToolCall{
+		{ID: "call_1", Type: "function", Function: sdk.FunctionCall{Name: "read", Arguments: `{ "id": 9007199254740993 }`}},
+		{ID: "call_2", Type: "function", Function: sdk.FunctionCall{Name: "list", Arguments: `{partial`}},
+	}
+	original := ResponseFromCompletion(&sdk.ChatCompletion{
+		ReasoningContent: "Check both files", Content: "Reading files now.", ToolCalls: calls,
+	}, "r", "m", nil, nil)
+	raw, err := json.Marshal(original.Output)
+	require.NoError(t, err)
+	var input ResponsesInput
+	require.NoError(t, json.Unmarshal(raw, &input))
+	// Parallel outputs may finish in a different order than the calls.
+	input.Items = append(input.Items,
+		ResponsesInputItem{Type: "function_call_output", CallID: "call_2", Output: strOutput("file list")},
+		ResponsesInputItem{Type: "function_call_output", CallID: "call_1", Output: strOutput("file contents")},
+	)
+	got := RequestToSDK(&ResponsesRequest{Input: input})
+	require.Len(t, got.Messages, 3)
+	assert.Equal(t, "assistant", got.Messages[0].Role)
+	assert.Equal(t, "Reading files now.", got.Messages[0].Content)
+	assert.Equal(t, "Check both files", got.Messages[0].ReasoningContent)
+	assert.Equal(t, calls, got.Messages[0].ToolCalls)
+	assert.Equal(t, "tool", got.Messages[1].Role)
+	assert.Equal(t, "call_2", got.Messages[1].ToolCallID)
+	assert.Equal(t, "file list", got.Messages[1].Content)
+	assert.Equal(t, "tool", got.Messages[2].Role)
+	assert.Equal(t, "call_1", got.Messages[2].ToolCallID)
+	assert.Equal(t, "file contents", got.Messages[2].Content)
+	// parallel_tool_calls limits future generation, not replayed history.
+	parallel := false
+	assert.Equal(t, got.Messages, RequestToSDK(&ResponsesRequest{Input: input, ParallelToolCalls: &parallel}).Messages)
+}
+
+func TestRequestToSDKToolTurnBoundaries(t *testing.T) {
+	req := parseRequest(t, `{"input":[
+		{"type":"message","role":"user","content":"start"},
+		{"type":"function_call","call_id":"c1","name":"read","arguments":"{}"},
+		{"type":"reasoning","summary":[{"type":"summary_text","text":"check more"}]},
+		{"type":"message","role":"assistant","content":"also list"},
+		{"type":"custom_tool_call","call_id":"c2","name":"shell","input":"ls"},
+		{"type":"reasoning","summary":[{"type":"summary_text","text":"before outputs"}]},
+		{"type":"function_call_output","call_id":"c1","output":"read result"},
+		{"type":"custom_tool_call_output","call_id":"c2","output":"shell result"},
+		{"type":"message","role":"assistant","content":"done"},
+		{"type":"message","role":"user","content":"next"},
+		{"type":"tool_search_call","execution":"client","call_id":"c3","arguments":{"query":"files"}},
+		{"type":"tool_search_output","execution":"client","call_id":"c3","tools":[]}
+	]}`)
+	got := RequestToSDK(&req)
+	require.Len(t, got.Messages, 8)
+	assert.Equal(t, "user", got.Messages[0].Role)
+	assert.Equal(t, "assistant", got.Messages[1].Role)
+	assert.Equal(t, "also list", got.Messages[1].Content)
+	assert.Equal(t, "check more\n\nbefore outputs", got.Messages[1].ReasoningContent)
+	require.Len(t, got.Messages[1].ToolCalls, 2)
+	assert.Equal(t, "c1", got.Messages[1].ToolCalls[0].ID)
+	assert.Equal(t, "c2", got.Messages[1].ToolCalls[1].ID)
+	assert.JSONEq(t, `{"input":"ls"}`, got.Messages[1].ToolCalls[1].Function.Arguments)
+	assert.Equal(t, "c1", got.Messages[2].ToolCallID)
+	assert.Equal(t, "c2", got.Messages[3].ToolCallID)
+	assert.Equal(t, "done", got.Messages[4].Content)
+	assert.Empty(t, got.Messages[4].ToolCalls)
+	assert.Equal(t, "user", got.Messages[5].Role)
+	require.Len(t, got.Messages[6].ToolCalls, 1)
+	assert.Equal(t, "c3", got.Messages[6].ToolCalls[0].ID)
+	assert.Equal(t, "c3", got.Messages[7].ToolCallID)
+	// Conversion must not mutate the caller's reusable history.
+	assert.Equal(t, got.Messages, RequestToSDK(&req).Messages)
+}
+
+func TestRequestToSDKMergesAssistantItemsOnlyInToolTurns(t *testing.T) {
+	req := parseRequest(t, `{"input":[
+		{"type":"reasoning","summary":[{"type":"summary_text","text":"first plan"}]},
+		{"role":"assistant","content":"first text"},
+		{"type":"reasoning","summary":[{"type":"summary_text","text":"second plan"}]},
+		{"role":"assistant","content":"second text"},
+		{"type":"function_call","call_id":"c1","name":"read","arguments":"{}"},
+		{"type":"function_call_output","call_id":"c1","output":null},
+		{"role":"assistant","content":"answer part 1"},
+		{"role":"assistant","content":"answer part 2"}
+	]}`)
+	got := RequestToSDK(&req)
+	require.Len(t, got.Messages, 4)
+	assert.Equal(t, "first text\n\nsecond text", got.Messages[0].Content)
+	assert.Equal(t, "first plan\n\nsecond plan", got.Messages[0].ReasoningContent)
+	require.Len(t, got.Messages[0].ToolCalls, 1)
+	assert.Equal(t, "c1", got.Messages[0].ToolCalls[0].ID)
+	assert.Equal(t, "tool", got.Messages[1].Role)
+	assert.Empty(t, got.Messages[1].Content, "an explicit empty result still completes the call")
+	assert.Equal(t, "answer part 1", got.Messages[2].Content)
+	assert.Equal(t, "answer part 2", got.Messages[3].Content)
+}
+
+func TestMergeAssistantToolTurnsPreservesHistoryAndInput(t *testing.T) {
+	call := func(id string) sdk.Message {
+		return sdk.Message{Role: "assistant", ToolCalls: []sdk.ToolCall{{ID: id, Type: "function", Function: sdk.FunctionCall{Name: "read", Arguments: `{ "id": 9007199254740993 }`}}}}
+	}
+	messages := []sdk.Message{
+		{Role: "assistant", Content: "ordinary text 1"},
+		{Role: "assistant", Content: "ordinary text 2"},
+		{Role: "user", Content: "next turn"},
+		{Role: "assistant", Content: "fetching", ReasoningContent: "plan"},
+		call("a"), call("b"),
+		{Role: "tool", ToolCallID: "b", ContentParts: []sdk.ContentPart{{Type: "text", Text: "B"}, {Type: "image_url", ImageURL: &sdk.ImageURL{URL: "data:image/png;base64,aGVsbG8="}}}},
+		{Role: "tool", ToolCallID: "a", Content: "A"},
+		{Role: "system", Content: "new rules"},
+		call("c"),
+		{Role: "tool", ToolCallID: "c", Content: "C"},
+		{Role: "assistant", Content: "done"},
+	}
+	snapshot, err := json.Marshal(messages)
+	require.NoError(t, err)
+	got := mergeAssistantToolTurns(messages)
+	require.Len(t, got, 10)
+	assert.Equal(t, messages[:3], got[:3], "ordinary assistant histories must remain separate")
+	require.Len(t, got[3].ToolCalls, 2)
+	assert.Equal(t, "fetching", got[3].Content)
+	assert.Equal(t, "plan", got[3].ReasoningContent)
+	assert.Equal(t, messages[6:], got[4:], "tool outputs, system boundaries and subsequent turns must remain unchanged")
+	after, err := json.Marshal(messages)
+	require.NoError(t, err)
+	assert.Equal(t, snapshot, after, "grouping must not modify its input")
+	got[3].ToolCalls[0].Function.Arguments = "changed"
+	assert.Equal(t, `{ "id": 9007199254740993 }`, messages[4].ToolCalls[0].Function.Arguments, "merged calls must not alias the input slice")
+}
+
+func TestRequestToSDKPreservesCachedPrefixWhenHistoryGrows(t *testing.T) {
+	// Fill the SDK's affinity window before appending more tool turns. The
+	// conversion must be deterministic and must never rewrite completed turns.
+	longContext := strings.Repeat("Synthetic reference: keep each record and its original ordering unchanged.\n", 600)
+	message := func(role, text string) ResponsesInputItem {
+		return ResponsesInputItem{Role: role, Content: ResponsesContentList{{Type: "input_text", Text: text}}}
+	}
+	toolTurn := func(id string) []ResponsesInputItem {
+		return []ResponsesInputItem{
+			message("assistant", "First paragraph."), message("assistant", "Second paragraph."),
+			{Type: "function_call", CallID: id + "_a", Name: "read", Arguments: `{ "id": 9007199254740993 }`},
+			{Type: "function_call", CallID: id + "_b", Name: "list", Arguments: "{}"},
+			{Type: "function_call_output", CallID: id + "_b", Output: strOutput("list result")},
+			{Type: "function_call_output", CallID: id + "_a", Output: strOutput("read result")},
+		}
+	}
+	for _, toolFirst := range []bool{false, true} {
+		name := "long context before tools"
+		items := []ResponsesInputItem{message("user", longContext)}
+		if toolFirst {
+			name = "tools before long context"
+			items = []ResponsesInputItem{message("user", "Read the references.")}
+		}
+		t.Run(name, func(t *testing.T) {
+			items = append(items, toolTurn("initial")...)
+			if toolFirst {
+				items = append(items, message("user", longContext))
+			}
+			items = append(items, message("user", "Continue."))
+			req := &ResponsesRequest{Instructions: "Keep the reference unchanged.", Input: ResponsesInput{Items: items}, Tools: []ResponsesTool{
+				{Type: "function", Name: "read", Parameters: map[string]interface{}{"type": "object"}},
+				{Type: "function", Name: "list", Parameters: map[string]interface{}{"type": "object"}},
+			}}
+			initial := RequestToSDK(req)
+			prefix, err := json.Marshal(initial.Messages)
+			require.NoError(t, err)
+			affinity := sdk.ResolveAffinity(nil, initial.Messages, initial.Tools, 0, 0)
+			require.True(t, strings.HasPrefix(affinity, "auto:hash:"), "the test must use long-request affinity, not random routing")
+			for _, id := range []string{"next_1", "next_2", "next_3"} {
+				req.Input.Items = append(req.Input.Items, toolTurn(id)...)
+				req.Input.Items = append(req.Input.Items, message("user", "Continue "+id))
+				snapshot, err := json.Marshal(req)
+				require.NoError(t, err)
+				got := RequestToSDK(req)
+				gotPrefix, err := json.Marshal(got.Messages[:len(initial.Messages)])
+				require.NoError(t, err)
+				assert.Equal(t, prefix, gotPrefix, "appending a tool turn must preserve the old serialized prefix byte for byte")
+				assert.Equal(t, initial.Tools, got.Tools, "stable tool declarations must remain unchanged")
+				assert.Equal(t, affinity, sdk.ResolveAffinity(nil, got.Messages, got.Tools, 0, 0), "appending history beyond the window must not change session affinity")
+				assert.Equal(t, got.Messages, RequestToSDK(req).Messages, "replaying identical input must be deterministic")
+				after, err := json.Marshal(req)
+				require.NoError(t, err)
+				assert.Equal(t, snapshot, after, "conversion must not mutate caller history")
+			}
+		})
+	}
 }
 
 func parseRequest(t *testing.T, body string) ResponsesRequest {

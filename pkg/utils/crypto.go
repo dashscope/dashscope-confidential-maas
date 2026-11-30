@@ -18,6 +18,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdsa"
+	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -27,8 +28,6 @@ import (
 	"fmt"
 	"io"
 	"math/big"
-
-	"golang.org/x/crypto/hkdf"
 )
 
 // ConvertRSAPubKeyToPEM converts an RSA public key to PEM format
@@ -247,12 +246,9 @@ func DeriveSessionKey(sharedSecret, clientPublicKey, serverPublicKey []byte) ([]
 	// Use empty salt (HKDF will use zero salt)
 	salt := make([]byte, 0)
 
-	// Create HKDF reader
-	hkdfReader := hkdf.New(sha256.New, sharedSecret, salt, info)
-
 	// Derive 32-byte session key
-	sessionKey := make([]byte, 32)
-	if _, err := io.ReadFull(hkdfReader, sessionKey); err != nil {
+	sessionKey, err := hkdf.Key(sha256.New, sharedSecret, salt, string(info), 32)
+	if err != nil {
 		return nil, fmt.Errorf("failed to derive session key: %w", err)
 	}
 

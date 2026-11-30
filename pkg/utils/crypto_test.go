@@ -20,6 +20,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"testing"
 
@@ -343,6 +344,24 @@ func TestDeriveSessionKey(t *testing.T) {
 	differentSessionKey, err := DeriveSessionKey(differentSharedSecret, clientPubKey, serverPubKey)
 	assert.NoError(t, err)
 	assert.NotEqual(t, sessionKey, differentSessionKey)
+}
+
+// TestDeriveSessionKeyLegacyVector verifies the wire-compatible HKDF output.
+func TestDeriveSessionKeyLegacyVector(t *testing.T) {
+	sharedSecret := make([]byte, 32)
+	for i := range sharedSecret {
+		sharedSecret[i] = byte(i)
+	}
+	clientPublicKey, serverPublicKey := make([]byte, 65), make([]byte, 65)
+	clientPublicKey[0], serverPublicKey[0] = 4, 4
+	for i := 1; i < len(clientPublicKey); i++ {
+		clientPublicKey[i] = byte(i - 1)
+		serverPublicKey[i] = byte(i + 63)
+	}
+
+	key, err := DeriveSessionKey(sharedSecret, clientPublicKey, serverPublicKey)
+	require.NoError(t, err)
+	assert.Equal(t, "77b82218ae18b41e0f75d77738bf4b558fb0f61f84f90fd0b8a4a763e77bd1e7", hex.EncodeToString(key))
 }
 
 func TestGenerateKeyID(t *testing.T) {

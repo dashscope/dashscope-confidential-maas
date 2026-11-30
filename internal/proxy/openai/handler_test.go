@@ -12,32 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package main
+package openai
 
 import (
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"github.com/dashscope/dashscope-confidential-maas/sdk"
-
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
+	"github.com/dashscope/dashscope-confidential-maas/sdk"
 )
 
-// TestDebugLoggingFollowsCMAASDebugSetting verifies plaintext body logging is disabled by default and enabled explicitly.
-func TestDebugLoggingFollowsCMAASDebugSetting(t *testing.T) {
-	previousDebug := debugEnabled
+// TestHandlerDebugLogging verifies the per-handler setting controls plaintext request logging.
+func TestHandlerDebugLogging(t *testing.T) {
 	previousLogOutput := log.Writer()
 	t.Cleanup(func() {
-		debugEnabled = previousDebug
 		log.SetOutput(previousLogOutput)
 	})
 
@@ -54,18 +52,15 @@ func TestDebugLoggingFollowsCMAASDebugSetting(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var logs bytes.Buffer
 			log.SetOutput(&logs)
-			debugEnabled = tt.enabled
 
 			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"debug_marker":`))
 			rr := httptest.NewRecorder()
-			(&handler{}).ServeHTTP(rr, req)
+			(&handler{debug: tt.enabled}).ServeHTTP(rr, req)
 
 			if tt.expectLogging {
 				assert.Contains(t, logs.String(), "debug_marker")
-				assert.Contains(t, logs.String(), "proxy HTTP response")
 			} else {
 				assert.NotContains(t, logs.String(), "debug_marker")
-				assert.NotContains(t, logs.String(), "proxy HTTP response")
 			}
 		})
 	}
@@ -2512,28 +2507,6 @@ func TestRequestsForwardModel(t *testing.T) {
 	}
 }
 
-// TestParseModelNames covers comma lists, trimming, deduplication, and empty entries.
-func TestParseModelNames(t *testing.T) {
-	for _, tc := range []struct {
-		input string
-		want  []string
-	}{
-		{"A", []string{"A"}},
-		{" A, B,A ", []string{"A", "B"}},
-		{"", nil}, {" ", nil}, {"A,", nil}, {",A", nil}, {"A,,B", nil},
-	} {
-		t.Run(tc.input, func(t *testing.T) {
-			got, err := parseModelNames(tc.input)
-			if tc.want == nil {
-				require.ErrorContains(t, err, "empty model IDs")
-				return
-			}
-			require.NoError(t, err)
-			assert.Equal(t, tc.want, got)
-		})
-	}
-}
-
 // TestStaticModelLists covers both paths, empty arrays, multiple models, and alias presentation.
 func TestStaticModelLists(t *testing.T) {
 	for _, tc := range []struct {
@@ -2574,6 +2547,30 @@ func TestRequestsRejectEmptyModel(t *testing.T) {
 			(&handler{}).ServeHTTP(rr, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
 			assert.Equal(t, http.StatusBadRequest, rr.Code)
 			assert.Contains(t, rr.Body.String(), "model")
+		}
+	}
+}
+
+// TestChatCompletionsRequiresImageURL reports a missing image URL before SDK initialization.
+func TestChatCompletionsRequiresImageURL(t *testing.T) {
+	for _, part := range []string{
+		`{"type":"image_url"}`,
+		`{"type":"image_url","image_url":null}`,
+		`{"type":"image_url","image_url":{}}`,
+		`{"type":"image_url","image_url":{"url":null}}`,
+		`{"type":"image_url","image_url":{"url":""}}`,
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", part, stream), func(t *testing.T) {
+				body := fmt.Sprintf(`{"model":"test-model","stream":%t,"messages":[{"role":"user","content":[%s]}]}`, stream, part)
+				rr := httptest.NewRecorder()
+				(&handler{}).ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
+				assert.Equal(t, http.StatusBadRequest, rr.Code, rr.Body.String())
+				var env openAIErrorResponse
+				require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &env))
+				assert.Equal(t, "invalid_parameter_error", env.Error.Code)
+				assert.Equal(t, "messages[0].content[0].image_url.url is required", env.Error.Message)
+			})
 		}
 	}
 }

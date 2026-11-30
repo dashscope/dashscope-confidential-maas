@@ -12,26 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package main
+package openai
 
 import (
 	"bytes"
 	"errors"
 	"fmt"
-	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"log"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/dashscope/dashscope-confidential-maas/sdk"
-
 	"github.com/google/uuid"
+
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
+	"github.com/dashscope/dashscope-confidential-maas/sdk"
 )
 
 const (
-	maxRequestBodyBytes      int64 = 64 * 1024 * 1024
+	maxRequestBodyBytes      int64 = 128 * 1024 * 1024
 	cmaasProxyAffinityHeader       = "X-DashScope-CMaaS-Proxy-Affinity"
 )
 
@@ -39,42 +39,8 @@ var (
 	errRequestBodyTooLarge = errors.New("request body is too large")
 )
 
-type bodyLogResponseWriter struct {
-	http.ResponseWriter
-	statusCode int
-	body       bytes.Buffer
-}
-
-type bodyLogFlushResponseWriter struct {
-	*bodyLogResponseWriter
-	flusher http.Flusher
-}
-
-func (w *bodyLogResponseWriter) WriteHeader(statusCode int) {
-	if w.statusCode != 0 {
-		return
-	}
-	w.statusCode = statusCode
-	w.ResponseWriter.WriteHeader(statusCode)
-}
-
-func (w *bodyLogResponseWriter) Write(data []byte) (int, error) {
-	if w.statusCode == 0 {
-		w.statusCode = http.StatusOK
-	}
-	written, err := w.ResponseWriter.Write(data)
-	_, _ = w.body.Write(data[:written])
-	return written, err
-}
-
-func (w *bodyLogFlushResponseWriter) Flush() {
-	if w.statusCode == 0 {
-		w.statusCode = http.StatusOK
-	}
-	w.flusher.Flush()
-}
-
 type handler struct {
+	debug           bool
 	manager         *sdk.SessionManager
 	models          []string
 	servedModelName string
@@ -82,22 +48,6 @@ type handler struct {
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if debugEnabled {
-		captured := &bodyLogResponseWriter{ResponseWriter: w}
-		if flusher, ok := w.(http.Flusher); ok {
-			w = &bodyLogFlushResponseWriter{bodyLogResponseWriter: captured, flusher: flusher}
-		} else {
-			w = captured
-		}
-		defer func() {
-			statusCode := captured.statusCode
-			if statusCode == 0 {
-				statusCode = http.StatusOK
-			}
-			log.Printf("[DEBUG] proxy HTTP response method=%s request_uri=%q status=%d body_bytes=%d body=%q", r.Method, r.URL.RequestURI(), statusCode, captured.body.Len(), captured.body.String())
-		}()
-	}
-
 	switch r.URL.Path {
 	case "/v1/chat/completions", "/chat/completions":
 		h.chatCompletions(w, r)
@@ -212,7 +162,7 @@ func (h *handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer r.Body.Close()
-	if debugEnabled {
+	if h.debug {
 		log.Printf("[DEBUG] proxy HTTP request method=%s request_uri=%q body_bytes=%d body=%q", r.Method, r.URL.RequestURI(), len(body), body)
 	}
 	var req openAIChatRequest
@@ -574,7 +524,9 @@ func applyChatParameters(req *openAIChatRequest, sdkReq *sdk.ChatCompletionReque
 	return nil
 }
 
-// completions handles OpenAI Completions API requests (--backend vllm / openai)
+// completions handles legacy OpenAI Completions requests by converting prompt to a user message.
+// Deprecated: /v1/completions and /completions will be removed in v0.4.0.
+// Use /v1/chat/completions instead.
 func (h *handler) completions(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "", "")
@@ -587,7 +539,7 @@ func (h *handler) completions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer r.Body.Close()
-	if debugEnabled {
+	if h.debug {
 		log.Printf("[DEBUG] proxy HTTP request method=%s request_uri=%q body_bytes=%d body=%q", r.Method, r.URL.RequestURI(), len(body), body)
 	}
 
@@ -664,4 +616,23 @@ func (h *handler) completions(w http.ResponseWriter, r *http.Request) {
 		requestID, completion.RequestID, req.Stream, time.Since(requestStartedAt).Milliseconds(),
 		completion.Usage.PromptTokens, completion.Usage.CompletionTokens, cached, sdk.CacheHitPct(cached, completion.Usage.PromptTokens),
 		ctx.Err(), completion.Error)
+}
+
+// Options configures protocol handling with resources owned by the proxy process.
+type Options struct {
+	Models          []string
+	ServedModelName string
+	InferenceSlots  chan struct{}
+	Debug           bool
+}
+
+// NewHandler borrows the manager and concurrency slots; it does not close them.
+func NewHandler(manager *sdk.SessionManager, opts Options) http.Handler {
+	return &handler{
+		manager:         manager,
+		models:          opts.Models,
+		servedModelName: opts.ServedModelName,
+		inferenceSlots:  opts.InferenceSlots,
+		debug:           opts.Debug,
+	}
 }

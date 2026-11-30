@@ -5,10 +5,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dashscope/dashscope-confidential-maas/sdk"
-
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/dashscope/dashscope-confidential-maas/sdk"
 )
 
 func TestChatStreamConverterTextStreaming(t *testing.T) {

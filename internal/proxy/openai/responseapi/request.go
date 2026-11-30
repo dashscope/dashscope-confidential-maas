@@ -45,7 +45,7 @@ func RequestToSDK(req *ResponsesRequest) *sdk.ChatCompletionRequest {
 		}
 	}
 
-	result := &sdk.ChatCompletionRequest{Messages: messages, ParallelToolCalls: req.ParallelToolCalls, Logprobs: req.Logprobs}
+	result := &sdk.ChatCompletionRequest{Messages: mergeAssistantToolTurns(messages), ParallelToolCalls: req.ParallelToolCalls, Logprobs: req.Logprobs}
 	if slices.Contains(req.Include, "message.output_text.logprobs") {
 		enabled := true
 		result.Logprobs = &enabled
@@ -100,6 +100,48 @@ func RequestToSDK(req *ResponsesRequest) *sdk.ChatCompletionRequest {
 	}
 
 	return result
+}
+
+// Responses represents one assistant turn as separate reasoning, text and tool
+// call items. Chat requires all parallel calls in one assistant message before
+// their tool replies. Only merge adjacent assistant messages in a tool turn;
+// never move calls or replies across a tool result, user or system boundary.
+func mergeAssistantToolTurns(messages []sdk.Message) []sdk.Message {
+	merged := make([]sdk.Message, 0, len(messages))
+	for start := 0; start < len(messages); {
+		end := start
+		callCount := 0
+		for end < len(messages) && messages[end].Role == "assistant" && len(messages[end].ContentParts) == 0 {
+			callCount += len(messages[end].ToolCalls)
+			end++
+		}
+		if end == start {
+			merged = append(merged, messages[start])
+			start++
+			continue
+		}
+		if callCount == 0 || end == start+1 {
+			merged = append(merged, messages[start:end]...)
+		} else {
+			turn := sdk.Message{Role: "assistant", ToolCalls: make([]sdk.ToolCall, 0, callCount)}
+			var content, reasoning []string
+			for _, message := range messages[start:end] {
+				if message.Content != "" {
+					content = append(content, message.Content)
+				}
+				if message.ReasoningContent != "" {
+					reasoning = append(reasoning, message.ReasoningContent)
+				}
+				turn.ToolCalls = append(turn.ToolCalls, message.ToolCalls...)
+			}
+			// Preserve boundaries between distinct assistant messages, not chunks.
+			turn.Content = strings.Join(content, "\n\n")
+			turn.ReasoningContent = strings.Join(reasoning, "\n\n")
+			merged = append(merged, turn)
+		}
+		start = end
+	}
+	return merged
 }
 
 func toSDKMessage(item *ResponsesInputItem, tc *ToolContext) sdk.Message {

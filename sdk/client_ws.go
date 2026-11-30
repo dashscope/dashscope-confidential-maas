@@ -321,7 +321,7 @@ func (t *webSocketTransport) doInference(ctx context.Context, session *webSocket
 }
 
 func (t *webSocketTransport) performInference(ctx context.Context, session *webSocketSession, req *ChatCompletionRequest) (*ChatCompletion, error) {
-	inferReq, err := buildInferenceRequest(ctx, session.sessionKey, "", t.client.model, t.client.route, req)
+	inferReq, err := buildInferenceRequest(ctx, cmaasMultimodalEncLegacy, session.sessionKey, "", t.client.model, t.client.route, req)
 	if err != nil {
 		return nil, err
 	}
@@ -376,7 +376,7 @@ func (t *webSocketTransport) performInferenceStream(ctx context.Context, session
 		inferReqSource = &reqCopy
 	}
 
-	inferReq, err := buildInferenceRequest(streamCtx, session.sessionKey, "", t.client.model, t.client.route, inferReqSource)
+	inferReq, err := buildInferenceRequest(streamCtx, cmaasMultimodalEncLegacy, session.sessionKey, "", t.client.model, t.client.route, inferReqSource)
 	if err != nil {
 		return nil, err
 	}

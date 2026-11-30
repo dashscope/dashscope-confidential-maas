@@ -16,6 +16,7 @@ package sdk
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"net/http"
@@ -23,6 +24,15 @@ import (
 
 	"github.com/dashscope/dashscope-confidential-maas/pkg/protocol"
 	"github.com/dashscope/dashscope-confidential-maas/pkg/utils"
+)
+
+type multimodalEncryptionMode uint8
+
+const (
+	// cmaasMultimodalEncLegacy encrypts the complete Data URL without a CMAASENC header.
+	cmaasMultimodalEncLegacy multimodalEncryptionMode = iota
+	// cmaasMultimodalEncV1 uses the CMAASENC version 1 format written by utils.EncryptImage.
+	cmaasMultimodalEncV1
 )
 
 const encryptedBackendErrorStatusPrefix = "cmaas_encrypted_error:v1:"
@@ -94,7 +104,7 @@ func buildParameters(req *ChatCompletionRequest, sessionKey []byte) (map[string]
 // session-key-protected fields: Message.Content, Message.ReasoningContent and every
 // Message.ToolCalls[].Function.{Name,Arguments}. Role, ToolCallID,
 // ToolCall.Index, ToolCall.ID and ToolCall.Type remain plaintext refs.
-func encryptOutboundMessages(ctx context.Context, in []Message, sessionKey []byte) ([]Message, error) {
+func encryptOutboundMessages(ctx context.Context, encryptionMode multimodalEncryptionMode, in []Message, sessionKey []byte) ([]Message, error) {
 	out := make([]Message, len(in))
 	for i, msg := range in {
 		out[i] = Message{
@@ -102,7 +112,7 @@ func encryptOutboundMessages(ctx context.Context, in []Message, sessionKey []byt
 			ToolCallID: msg.ToolCallID,
 		}
 		if len(msg.ContentParts) > 0 {
-			parts, err := encryptContentParts(ctx, i, msg.ContentParts, sessionKey)
+			parts, err := encryptContentParts(ctx, encryptionMode, i, msg.ContentParts, sessionKey)
 			if err != nil {
 				return nil, err
 			}
@@ -152,7 +162,7 @@ func encryptOutboundMessages(ctx context.Context, in []Message, sessionKey []byt
 	return out, nil
 }
 
-func encryptContentParts(ctx context.Context, messageIndex int, in []ContentPart, sessionKey []byte) ([]ContentPart, error) {
+func encryptContentParts(ctx context.Context, encryptionMode multimodalEncryptionMode, messageIndex int, in []ContentPart, sessionKey []byte) ([]ContentPart, error) {
 	out := make([]ContentPart, len(in))
 	for i, part := range in {
 		out[i] = part
@@ -176,10 +186,26 @@ func encryptContentParts(ctx context.Context, messageIndex int, in []ContentPart
 			if part.ImageURL == nil || part.ImageURL.URL == "" {
 				return nil, &ValidationError{Message: fmt.Sprintf("messages[%d].content[%d].image_url.url is required", messageIndex, i)}
 			}
-			if _, _, err := utils.DecodeImageDataURL(part.ImageURL.URL); err != nil {
+			mediaType, data, err := utils.DecodeImageDataURL(part.ImageURL.URL)
+			if err != nil {
 				return nil, &ValidationError{Message: fmt.Sprintf("invalid messages[%d].content[%d].image_url.url: %v", messageIndex, i, err)}
 			}
-			encrypted, err := encryptContent(part.ImageURL.URL, sessionKey)
+			var encrypted string
+			switch encryptionMode {
+			case cmaasMultimodalEncV1:
+				if len(mediaType) > 65535 {
+					return nil, &ValidationError{Message: fmt.Sprintf("messages[%d].content[%d].image_url.url: image media type is too long", messageIndex, i)}
+				}
+				var object []byte
+				object, err = utils.EncryptImage(mediaType, data, sessionKey)
+				if err == nil {
+					encrypted = utils.CmaasDataURLPrefix + base64.StdEncoding.EncodeToString(object)
+				}
+			case cmaasMultimodalEncLegacy:
+				encrypted, err = encryptContent(part.ImageURL.URL, sessionKey)
+			default:
+				return nil, fmt.Errorf("unsupported multimodal encryption mode: %d", encryptionMode)
+			}
 			if err != nil {
 				return nil, fmt.Errorf("failed to encrypt message %d content part %d image_url.url: %w", messageIndex, i, err)
 			}
@@ -278,8 +304,8 @@ func decryptEncryptedErrorStatus(message string, sessionKey []byte) (string, boo
 	return plaintext, true, err
 }
 
-func buildInferenceRequest(ctx context.Context, sessionKey []byte, sessionKeyID, model string, route modelRoute, req *ChatCompletionRequest) (*DashScopeMessage, error) {
-	encryptedMessages, err := encryptOutboundMessages(ctx, req.Messages, sessionKey)
+func buildInferenceRequest(ctx context.Context, encryptionMode multimodalEncryptionMode, sessionKey []byte, sessionKeyID, model string, route modelRoute, req *ChatCompletionRequest) (*DashScopeMessage, error) {
+	encryptedMessages, err := encryptOutboundMessages(ctx, encryptionMode, req.Messages, sessionKey)
 	if err != nil {
 		return nil, err
 	}

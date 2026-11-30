@@ -112,25 +112,72 @@ func UsageFromSDK(u *sdk.TokenUsage) *ResponsesUsage {
 	if u == nil {
 		return nil
 	}
-	var outputDetails map[string]interface{}
-	if len(u.CompletionTokensDetails) > 0 || u.ReasoningTokens != nil {
-		outputDetails = make(map[string]interface{}, len(u.CompletionTokensDetails)+1)
-		for k, v := range u.CompletionTokensDetails {
-			outputDetails[k] = v
+	inputDetails := make(map[string]interface{}, len(u.PromptTokensDetails)+len(u.InputTokensDetails))
+	for k, v := range u.PromptTokensDetails {
+		inputDetails[k] = v
+	}
+	for k, v := range u.InputTokensDetails {
+		inputDetails[k] = v
+	}
+	outputDetails := make(map[string]interface{}, len(u.CompletionTokensDetails)+1)
+	for k, v := range u.CompletionTokensDetails {
+		outputDetails[k] = v
+	}
+	if u.ReasoningTokens != nil {
+		if _, ok := outputDetails["reasoning_tokens"]; !ok {
+			outputDetails["reasoning_tokens"] = *u.ReasoningTokens
 		}
-		if u.ReasoningTokens != nil {
-			if _, ok := outputDetails["reasoning_tokens"]; !ok {
-				outputDetails["reasoning_tokens"] = *u.ReasoningTokens
-			}
+	}
+	inputStats, inputModalities := splitTokenDetails(inputDetails)
+	outputStats, _ := splitTokenDetails(outputDetails)
+	xDetails := u.XDetails
+	if len(xDetails) == 0 && (u.PromptTokens != 0 || u.CompletionTokens != 0 || u.TotalTokens != 0 || len(inputDetails) > 0 || len(outputDetails) > 0) {
+		detail := map[string]interface{}{
+			"input_tokens":   u.PromptTokens,
+			"output_tokens":  u.CompletionTokens,
+			"total_tokens":   u.TotalTokens,
+			"x_billing_type": "response_api",
 		}
+		if len(inputModalities) > 0 {
+			detail["input_tokens_details"] = inputModalities
+		}
+		if len(outputDetails) > 0 {
+			detail["output_tokens_details"] = outputDetails
+		}
+		if len(inputStats) > 0 {
+			detail["prompt_tokens_details"] = inputStats
+		}
+		if imageTokens, ok := inputModalities["image_tokens"]; ok {
+			detail["image_tokens"] = imageTokens
+		}
+		xDetails = []map[string]interface{}{detail}
 	}
 	return &ResponsesUsage{
 		InputTokens:         u.PromptTokens,
 		OutputTokens:        u.CompletionTokens,
 		TotalTokens:         u.TotalTokens,
-		InputTokensDetails:  u.PromptTokensDetails,
-		OutputTokensDetails: outputDetails,
+		InputTokensDetails:  inputStats,
+		OutputTokensDetails: outputStats,
+		XDetails:            xDetails,
 	}
+}
+
+func splitTokenDetails(details map[string]interface{}) (stats, modalities map[string]interface{}) {
+	for key, value := range details {
+		switch key {
+		case "text_tokens", "image_tokens":
+			if modalities == nil {
+				modalities = make(map[string]interface{})
+			}
+			modalities[key] = value
+		default:
+			if stats == nil {
+				stats = make(map[string]interface{})
+			}
+			stats[key] = value
+		}
+	}
+	return stats, modalities
 }
 
 func validSearchArguments(name, args string, tc *ToolContext) bool {

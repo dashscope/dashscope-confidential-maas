@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package main
+package openai
 
 import (
 	"fmt"
-	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"strconv"
 
+	"github.com/dashscope/dashscope-confidential-maas/internal/json"
 	"github.com/dashscope/dashscope-confidential-maas/sdk"
 )
 

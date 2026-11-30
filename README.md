@@ -251,7 +251,7 @@ type Options struct {
 The following environment variables apply to applications built on the SDK.
 
 - **`CMAAS_GATEWAY_EXTRA_HEADERS`**: Sets headers added to Model Studio gateway requests as comma-separated `name=value` pairs. Its priority is lower than `GatewayExtraHeaders`.
-- **`CMAAS_DEBUG`**: Set to `true` to enable SDK diagnostic logs. The two proxies also log complete plaintext HTTP request and response bodies.
+- **`CMAAS_DEBUG`**: Set to `true` to enable SDK diagnostic logs. The proxies also log complete plaintext HTTP request and response bodies.
 
 #### Session Affinity
 
@@ -261,11 +261,11 @@ To specify session affinity explicitly, set `X-DashScope-CMaaS-Proxy-Affinity`: 
 
 ### Compatible HTTP Proxies
 
-For integrations that already speak OpenAI or Anthropic protocols, the repository ships two local HTTP proxies built on the SDK. Starting with v0.3.2, both proxies are built on the `SessionManager` API in place of the previous `Client` API.
+For integrations that already speak OpenAI or Anthropic protocols, the repository provides standalone `openai-proxy` and `anthropic-proxy` commands, plus `cmaas-api-proxy` to serve both protocols on one port. All use the SDK `SessionManager` API.
 
-> **Note**: Both proxies handle plaintext API requests and must run within the user's trusted environment.
+> **Note**: All proxies handle plaintext API requests and must run within the user's trusted environment.
 
-Both proxies listen on `127.0.0.1:8080` by default. To run both proxies on the same host, set a different `--listen` port for one of them. To accept connections from other hosts, explicitly set `--listen` to a non-loopback address (for example, `0.0.0.0:8080`) and enforce appropriate network access controls; do not expose an unprotected proxy directly to an untrusted network.
+All proxies listen on `127.0.0.1:8080` by default. When running multiple proxy processes on the same host, give each a different `--listen` port. To accept connections from other hosts, explicitly set `--listen` to a non-loopback address (for example, `0.0.0.0:8080`) and enforce appropriate network access controls; do not expose an unprotected proxy directly to an untrusted network.
 
 #### OpenAI-Compatible Proxy (`cmd/openai-proxy/`)
 
@@ -440,11 +440,33 @@ resp = client.messages.create(
 print(resp.content[0].text)
 ```
 
-Both proxies log the locally generated `local_request_id` and, when available, the gateway-returned `request_id` to support troubleshooting.
+All proxies log the locally generated `local_request_id` and, when available, the gateway-returned `request_id` to support troubleshooting.
 
 **Environment variables**:
 
-- **`CMAAS_ALLOW_ATTESTATION_FALLBACK`**: Set to `true` to enable attestation fallback. It is disabled by default, and either proxy emits a security warning when it is enabled.
+- **`CMAAS_ALLOW_ATTESTATION_FALLBACK`**: Set to `true` to enable attestation fallback. It is disabled by default, and each proxy emits a security warning when it is enabled.
+
+#### Combined API Proxy (`cmd/cmaas-api-proxy/`)
+
+Exposes OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages APIs so OpenAI and Anthropic clients can access a CMaaS backend through one proxy. Each endpoint supports the same features as its counterpart in the proxies above.
+
+```bash
+# From the repository root
+make cmaas-api-proxy
+
+export DASHSCOPE_API_KEY=your_api_key
+bin/cmaas-api-proxy \
+  --endpoint https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services \
+  --listen   127.0.0.1:8080
+```
+
+Endpoints:
+
+- `POST /v1/chat/completions` — OpenAI Chat Completions API
+- `POST /v1/responses` — OpenAI Responses API
+- `POST /v1/messages` — Anthropic Messages API
+
+See the OpenAI Chat, OpenAI Responses, and Anthropic Messages `curl` or Python SDK examples above.
 
 ### Attestation and Auditing
 

@@ -249,7 +249,7 @@ type Options struct {
 以下环境变量对基于 SDK 构建的应用生效。
 
 - **`CMAAS_GATEWAY_EXTRA_HEADERS`**：设置访问百炼网关时附加的 Header，格式为逗号分隔的 `name=value`，优先级低于 `GatewayExtraHeaders`。
-- **`CMAAS_DEBUG`**：设为 `true` 可启用 SDK 诊断日志；两个代理还会记录完整的明文 HTTP 请求体与响应体。
+- **`CMAAS_DEBUG`**：设为 `true` 可启用 SDK 诊断日志；各代理还会记录完整的明文 HTTP 请求体与响应体。
 
 #### 会话亲和
 
@@ -259,11 +259,11 @@ type Options struct {
 
 ### 协议兼容 HTTP 代理
 
-针对已经基于 OpenAI 或 Anthropic 协议构建的集成场景，本仓库提供两个基于 SDK 的本地 HTTP 代理。自 v0.3.2 起，本地兼容代理默认基于 `SessionManager` API 进行构建（替代原有基于 `Client` API 构建的版本）。
+针对面向 OpenAI 或 Anthropic 协议构建的集成场景，本仓库提供基于 SDK 的本地兼容 API HTTP 代理 `openai-proxy`/`anthropic-proxy`（以及合并两种兼容 API 的统一代理 `cmaas-api-proxy`）。本地兼容代理均基于 SDK 的 `SessionManager` 进行构建。
 
-> **注意**：两个代理会处理明文 API 请求，必须运行在用户的可信环境中。
+> **注意**：所有代理均会处理明文推理请求，必须运行在用户的可信环境中。
 
-两个代理默认均监听 `127.0.0.1:8080`。同一主机同时运行两个代理时，需要通过 `--listen` 为其中一个指定不同端口。如需允许其他主机访问，必须通过 `--listen` 显式指定非回环地址（例如 `0.0.0.0:8080`），并配置网络访问控制，避免将未受保护的代理服务直接暴露到不可信网络。
+各代理默认均监听 `127.0.0.1:8080`。同一主机运行多个代理进程时，需要通过 `--listen` 为各进程指定不同端口。如需允许其他主机访问，必须通过 `--listen` 显式指定非回环地址（例如 `0.0.0.0:8080`），并配置网络访问控制，避免将未受保护的代理服务直接暴露到不可信网络。
 
 #### OpenAI 兼容代理 (`cmd/openai-proxy/`)
 
@@ -438,11 +438,33 @@ resp = client.messages.create(
 print(resp.content[0].text)
 ```
 
-两个代理在日志中都会打印本地生成的 `local_request_id`，并在获取到网关返回的 `request_id` 时一并记录，便于问题排查。
+各代理在日志中都会打印本地生成的 `local_request_id`，并在获取到网关返回的 `request_id` 时一并记录，便于问题排查。
 
 **环境变量**：
 
 - **`CMAAS_ALLOW_ATTESTATION_FALLBACK`**：设为 `true` 可开启远程证明验证降级，默认关闭。启用时代理会输出安全告警。
+
+#### 统一 API 代理 (`cmd/cmaas-api-proxy/`)
+
+对外同时提供 OpenAI Chat Completions、OpenAI Responses 和 Anthropic Messages API，使 OpenAI 与 Anthropic 客户端能够通过同一个代理接入 CMaaS 后端。各端点支持的功能与上述对应代理一致。
+
+```bash
+# 在代码库根目录执行
+make cmaas-api-proxy
+
+export DASHSCOPE_API_KEY=your_api_key
+bin/cmaas-api-proxy \
+  --endpoint https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services \
+  --listen   127.0.0.1:8080
+```
+
+提供的端点：
+
+- `POST /v1/chat/completions` —— OpenAI Chat Completions API
+- `POST /v1/responses` —— OpenAI Responses API
+- `POST /v1/messages` —— Anthropic Messages API
+
+调用方式参见上文 OpenAI Chat、OpenAI Responses 和 Anthropic Messages 的 `curl` 或 Python SDK 示例。
 
 ### 远程证明与离线审计
 

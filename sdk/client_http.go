@@ -382,7 +382,7 @@ func cloneJSONMap(value map[string]interface{}) (map[string]interface{}, error) 
 }
 
 func (t *httpTransport) performInference(ctx context.Context, session *httpSession, req *ChatCompletionRequest) (*ChatCompletion, error) {
-	inferReq, err := buildInferenceRequest(ctx, session.sessionKey, session.sessionKeyID, t.client.model, t.client.route, req)
+	inferReq, err := buildInferenceRequest(ctx, t.client.multimodalEncryption, session.sessionKey, session.sessionKeyID, t.client.model, t.client.route, req)
 	if err != nil {
 		return nil, err
 	}
@@ -430,7 +430,7 @@ func (t *httpTransport) performInferenceStream(ctx context.Context, session *htt
 	attemptsUsed := 0
 	for ; attemptsUsed <= httpSessionRecoveryRetries; attemptsUsed++ {
 		var inferReq *DashScopeMessage
-		inferReq, err = buildInferenceRequest(streamCtx, currentSession.sessionKey, currentSession.sessionKeyID, t.client.model, t.client.route, inferReqSource)
+		inferReq, err = buildInferenceRequest(streamCtx, t.client.multimodalEncryption, currentSession.sessionKey, currentSession.sessionKeyID, t.client.model, t.client.route, inferReqSource)
 		if err != nil {
 			return nil, err
 		}
@@ -489,7 +489,7 @@ func (t *httpTransport) performInferenceStream(ctx context.Context, session *htt
 					currentSession.Close()
 					currentSession = recoveredSession
 					completion.Attestation = recoveredSession.attestation
-					inferReq, buildErr := buildInferenceRequest(streamCtx, currentSession.sessionKey, currentSession.sessionKeyID, t.client.model, t.client.route, inferReqSource)
+					inferReq, buildErr := buildInferenceRequest(streamCtx, t.client.multimodalEncryption, currentSession.sessionKey, currentSession.sessionKeyID, t.client.model, t.client.route, inferReqSource)
 					if buildErr != nil {
 						completion.Error = buildErr
 						return
@@ -497,17 +497,12 @@ func (t *httpTransport) performInferenceStream(ctx context.Context, session *htt
 					debugf("http inference stream retry started session_id_hash=%q session_key_id_hash=%q attempt=%d", shortSessionID(currentSession.sessionID), shortSessionID(currentSession.sessionKeyID), attempt+1)
 					httpResp, buildErr = postDashScopeHTTPStream(streamCtx, t.http, t.client.endpoint, t.client.apiKey, currentSession.sessionID, t.client.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(inferReq))
 					if buildErr != nil {
-						buildErr = decryptHTTPGatewayError(buildErr, currentSession.sessionKey)
-					}
-					if buildErr != nil {
-						completion.Error = buildErr
+						completion.Error = decryptHTTPGatewayError(buildErr, currentSession.sessionKey)
+						completion.RequestID = RequestIDFromError(completion.Error)
 						return
 					}
-					retryRequestID := dashScopeHTTPGatewayRequestID("", httpResp.Header)
-					if retryRequestID != "" {
-						completion.RequestID = retryRequestID
-					}
-					debugf("http inference stream retry opened session_id_hash=%q session_key_id_hash=%q request_id=%q attempt=%d", shortSessionID(currentSession.sessionID), shortSessionID(currentSession.sessionKeyID), retryRequestID, attempt+1)
+					completion.RequestID = dashScopeHTTPGatewayRequestID("", httpResp.Header)
+					debugf("http inference stream retry opened session_id_hash=%q session_key_id_hash=%q request_id=%q attempt=%d", shortSessionID(currentSession.sessionID), shortSessionID(currentSession.sessionKeyID), completion.RequestID, attempt+1)
 					continue
 				}
 				completion.Error = err
@@ -565,18 +560,29 @@ func readHTTPStreamResponse(ctx context.Context, httpResp *http.Response, sessio
 			continue
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "[DONE]" {
-			return false, nil
+		// Some gateways omit SSE error markers on an HTTP error response.
+		// Prefer an explicit event error status, then the outer HTTP error status.
+		statusCode := 0
+		if eventStatusCode >= http.StatusBadRequest {
+			statusCode = eventStatusCode
+		} else if httpResp.StatusCode >= http.StatusBadRequest {
+			statusCode = httpResp.StatusCode
 		}
-		if eventType == "error" || eventStatusCode >= http.StatusBadRequest {
-			err := dashScopeGatewayHTTPError(eventStatusCode, []byte(data), httpResp.Header)
+		if eventType == "error" || statusCode >= http.StatusBadRequest {
+			if data == "[DONE]" {
+				data = "stream ended without an error payload"
+			}
+			err := dashScopeGatewayHTTPError(statusCode, []byte(data), httpResp.Header)
 			err = decryptHTTPGatewayError(err, sessionKey)
 			errorRequestID := RequestIDFromError(err)
 			if errorRequestID != "" && !*delivered {
 				completion.RequestID = errorRequestID
 			}
-			debugf("http inference stream error event session_id_hash=%q session_key_id_hash=%q stream_request_id=%q error_request_id=%q status=%d delivered=%t error=%v", shortSessionID(sessionID), shortSessionID(sessionKeyID), completion.RequestID, errorRequestID, eventStatusCode, *delivered, err)
+			debugf("http inference stream error event session_id_hash=%q session_key_id_hash=%q stream_request_id=%q error_request_id=%q status=%d delivered=%t error=%v", shortSessionID(sessionID), shortSessionID(sessionKeyID), completion.RequestID, errorRequestID, statusCode, *delivered, err)
 			return !*delivered && isRecoverableHTTPSessionError(err), err
+		}
+		if data == "[DONE]" {
+			return false, nil
 		}
 		resp, requestID, err := dashScopeMessageFromHTTPStreamData([]byte(data))
 		if err != nil {
@@ -609,6 +615,9 @@ func readHTTPStreamResponse(ctx context.Context, httpResp *http.Response, sessio
 	}
 	if ctx.Err() != nil {
 		return false, ctx.Err()
+	}
+	if httpResp.StatusCode >= http.StatusBadRequest {
+		return false, dashScopeGatewayHTTPError(httpResp.StatusCode, []byte("stream ended without an error payload"), httpResp.Header)
 	}
 	debugf("http inference stream ended unexpectedly session_id_hash=%q session_key_id_hash=%q request_id=%q context_error=%v", shortSessionID(sessionID), shortSessionID(sessionKeyID), completion.RequestID, ctx.Err())
 	return false, fmt.Errorf("HTTP stream ended before completion: %w", io.ErrUnexpectedEOF)

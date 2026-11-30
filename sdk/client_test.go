@@ -2033,7 +2033,7 @@ func reasoningTestGateway(t *testing.T, state *httpRecoveryTestServer, ws bool, 
 			assert.Equal(t, "call_1", messages[2].ToolCallID)
 			plaintext = Message{Role: "assistant", Content: "done"}
 		}
-		encrypted, err := encryptOutboundMessages(context.Background(), []Message{plaintext}, key)
+		encrypted, err := encryptOutboundMessages(context.Background(), cmaasMultimodalEncLegacy, []Message{plaintext}, key)
 		require.NoError(t, err)
 		message := &ResponseMessage{Role: "assistant", Content: encrypted[0].Content, ReasoningContent: encrypted[0].ReasoningContent, ToolCalls: encrypted[0].ToolCalls}
 		finish := "stop"
@@ -2254,4 +2254,323 @@ func TestSDKProxyFailureDoesNotConnectDirectly(t *testing.T) {
 	_, err = wsClient.Chat(ctx, req)
 	assert.Error(t, err)
 	assert.Zero(t, hits.Load())
+}
+
+// TestHTTPMultimodalEncryptionAndRecovery checks the Client and Manager wire format and re-encryption after session loss.
+func TestHTTPMultimodalEncryptionAndRecovery(t *testing.T) {
+	for _, useLegacy := range []bool{false, true} {
+		for _, managerAPI := range []bool{false, true} {
+			for _, stream := range []bool{false, true} {
+				for _, failure := range []string{"none", "HTTP422", "SSE422", "InvalidParameter"} {
+					if failure == "SSE422" && !stream {
+						continue
+					}
+					t.Run(fmt.Sprintf("UseLegacy%t/Manager%t/Stream%t/%s", useLegacy, managerAPI, stream, failure), func(t *testing.T) {
+						request := &ChatCompletionRequest{Stream: stream, Messages: []Message{{Role: "user", ContentParts: []ContentPart{
+							{Type: "text", Text: "describe these images"},
+							{Type: "image_url", ImageURL: &ImageURL{URL: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII=", Detail: "high"}},
+							{Type: "image_url", ImageURL: &ImageURL{URL: "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", Detail: "low"}},
+						}}}}
+						original := mustMarshalString(t, request)
+						state := newHTTPRecoveryTestServer(t)
+						var keys [][]byte
+						var images [][]string
+						server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							var wire dashScopeGatewayHTTPRequest
+							require.NoError(t, json.NewDecoder(r.Body).Decode(&wire))
+							if wire.Input["action"] == "key_negotiation" {
+								state.handleKeyNegotiation(w, r, wire)
+								return
+							}
+							state.mu.Lock()
+							key := append([]byte(nil), state.sessionKeys[httpRecoverySessionKey{sessionID: r.Header.Get(dashScopeSessionIDHeader), keyID: wire.Input["session_key_id"].(string)}]...)
+							state.inferences++
+							attempt := state.inferences
+							state.mu.Unlock()
+							require.Len(t, key, 32)
+							var messages []Message
+							require.NoError(t, json.Unmarshal([]byte(mustMarshalString(t, wire.Input["messages"])), &messages))
+							require.Len(t, messages, 1)
+							parts := messages[0].ContentParts
+							require.Len(t, parts, 3)
+							text, err := decryptContent(parts[0].Text, key)
+							require.NoError(t, err)
+							assert.Equal(t, "describe these images", text)
+							var encoded []string
+							for i := 1; i < len(parts); i++ {
+								assert.Equal(t, "image_url", parts[i].Type)
+								require.NotNil(t, parts[i].ImageURL)
+								image := parts[i].ImageURL
+								expected := request.Messages[0].ContentParts[i].ImageURL
+								assert.Equal(t, expected.Detail, image.Detail)
+								if useLegacy {
+									assert.False(t, strings.HasPrefix(image.URL, "data:"))
+									plaintext, err := decryptContent(image.URL, key)
+									require.NoError(t, err)
+									assert.Equal(t, expected.URL, plaintext)
+								} else {
+									require.True(t, strings.HasPrefix(image.URL, utils.CmaasDataURLPrefix))
+									object, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(image.URL, utils.CmaasDataURLPrefix))
+									require.NoError(t, err)
+									mime, raw, err := utils.DecryptImage(object, key)
+									require.NoError(t, err)
+									expectedMIME, expectedRaw, err := utils.DecodeImageDataURL(expected.URL)
+									require.NoError(t, err)
+									assert.Equal(t, expectedMIME, mime)
+									assert.Equal(t, expectedRaw, raw)
+								}
+								encoded = append(encoded, image.URL)
+							}
+							state.mu.Lock()
+							keys = append(keys, key)
+							images = append(images, encoded)
+							state.mu.Unlock()
+							if attempt == 1 {
+								switch failure {
+								case "HTTP422":
+									writeSessionUnavailable(w)
+									return
+								case "SSE422":
+									w.Header().Set("Content-Type", "text/event-stream")
+									fmt.Fprint(w, "event:error\n:HTTP_STATUS/422\ndata:{\"code\":\"SessionKeyUnavailable\",\"message\":\"Session key unavailable\"}\n\n")
+									return
+								case "InvalidParameter":
+									w.Header().Set("Content-Type", "application/json")
+									w.WriteHeader(http.StatusBadRequest)
+									require.NoError(t, json.NewEncoder(w).Encode(dashScopeGatewayHTTPErrorResponse{Code: "InvalidParameter", Message: "Multimodal input is not supported on this model"}))
+									return
+								}
+							}
+							if stream {
+								state.writeStreamInference(w, key, "images received")
+							} else {
+								state.writeNonStreamInference(w, key, "images received")
+							}
+						}))
+						defer server.Close()
+						var chat func(context.Context, *ChatCompletionRequest) (*ChatCompletion, error)
+						if managerAPI {
+							manager, err := NewSessionManager(&SessionManagerOptions{Options: Options{
+								Endpoint: server.URL + "/api/v1/services", APIKey: "test-api-key",
+								DisableTransparencyReport: true, UseLegacyMultimodalEncryption: useLegacy,
+							}})
+							require.NoError(t, err)
+							manager.verifier.pubKeyCache.SetDefault(state.serverPubKeyPEM, &verifiedPubKeyCacheEntry{verifiedAt: time.Now()})
+							defer manager.Close()
+							chat = func(ctx context.Context, req *ChatCompletionRequest) (*ChatCompletion, error) {
+								return manager.Chat(ctx, "test-model", http.Header{"X-Session-Affinity": []string{"images"}}, req)
+							}
+						} else {
+							client, err := NewClient(&Options{Endpoint: server.URL + "/api/v1/services", APIKey: "test-api-key", Model: "test-model", DisableTransparencyReport: true, UseLegacyMultimodalEncryption: useLegacy})
+							require.NoError(t, err)
+							defer client.Close()
+							client.addPubKeyCache(state.serverPubKeyPEM, &AttestationResult{VerifiedAt: time.Now()})
+							chat = client.Chat
+						}
+						ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+						defer cancel()
+						completion, err := chat(ctx, request)
+						if failure == "InvalidParameter" {
+							var apiErr *APIError
+							require.ErrorAs(t, err, &apiErr)
+							assert.Equal(t, "InvalidParameter", apiErr.Code)
+							assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+						} else {
+							require.NoError(t, err)
+							if stream {
+								var content string
+								for chunk := range completion.Chunks {
+									content += chunk.Content
+								}
+								require.NoError(t, completion.Error)
+								assert.Equal(t, "images received", content)
+								assert.Equal(t, "stop", completion.FinishReason)
+							} else {
+								assert.Equal(t, "images received", completion.Content)
+								assert.Equal(t, "stop", completion.FinishReason)
+							}
+						}
+						assert.Equal(t, original, mustMarshalString(t, request))
+						state.mu.Lock()
+						defer state.mu.Unlock()
+						attempts := 1
+						if failure == "HTTP422" || failure == "SSE422" {
+							attempts = 2
+							require.Len(t, keys, 2)
+							assert.NotEqual(t, keys[0], keys[1])
+							for i := range images[0] {
+								assert.NotEqual(t, images[0][i], images[1][i])
+								var err error
+								if useLegacy {
+									_, err = decryptContent(images[1][i], keys[0])
+								} else {
+									object, decodeErr := base64.StdEncoding.DecodeString(strings.TrimPrefix(images[1][i], utils.CmaasDataURLPrefix))
+									require.NoError(t, decodeErr)
+									_, _, err = utils.DecryptImage(object, keys[0])
+								}
+								assert.Error(t, err, "resent image must not authenticate with the expired session key")
+							}
+						}
+						assert.Equal(t, attempts, state.keyNegotiations)
+						assert.Equal(t, attempts, state.inferences)
+					})
+				}
+			}
+		}
+	}
+}
+
+// TestWebSocketMultimodalEncryption keeps complete Data URL encryption on the actual WS inference path.
+func TestWebSocketMultimodalEncryption(t *testing.T) {
+	for _, useLegacy := range []bool{false, true} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("UseLegacy%t/Stream%t", useLegacy, stream), func(t *testing.T) {
+				key := []byte("0123456789abcdef0123456789abcdef")
+				original := "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					upgrader := websocket.Upgrader{}
+					conn, err := upgrader.Upgrade(w, r, nil)
+					require.NoError(t, err)
+					defer conn.Close()
+					var wire DashScopeMessage
+					require.NoError(t, conn.ReadJSON(&wire))
+					assert.Equal(t, "inference", wire.Payload.Input["action"])
+					var messages []Message
+					require.NoError(t, json.Unmarshal([]byte(mustMarshalString(t, wire.Payload.Input["messages"])), &messages))
+					require.Len(t, messages, 1)
+					require.Len(t, messages[0].ContentParts, 1)
+					image := messages[0].ContentParts[0].ImageURL
+					require.NotNil(t, image)
+					assert.False(t, strings.HasPrefix(image.URL, "data:"))
+					plaintext, err := decryptContent(image.URL, key)
+					require.NoError(t, err)
+					assert.Equal(t, original, plaintext)
+					encrypted, err := encryptContent("image received", key)
+					require.NoError(t, err)
+					choice := InferenceChoice{Message: &ResponseMessage{Role: "assistant", Content: encrypted}, FinishReason: "stop"}
+					if stream {
+						choice.Delta, choice.Message = choice.Message, nil
+					}
+					output, err := json.Marshal(InferenceOutput{ProtocolVersion: 1, Choices: []InferenceChoice{choice}})
+					require.NoError(t, err)
+					require.NoError(t, conn.WriteJSON(DashScopeMessage{Header: DashScopeHeader{Event: "result-generated", StatusCode: 200}, Payload: DashScopePayload{Output: output, Usage: json.RawMessage(`{}`)}}))
+				}))
+				defer server.Close()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				conn, _, err := websocket.DefaultDialer.DialContext(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+				require.NoError(t, err)
+				defer conn.Close()
+				client, err := NewClient(&Options{
+					Endpoint: "ws" + strings.TrimPrefix(server.URL, "http"), APIKey: "test-api-key", Model: "test-model",
+					ReuseSession: true, DisableTransparencyReport: true, UseLegacyMultimodalEncryption: useLegacy,
+				})
+				require.NoError(t, err)
+				defer client.Close()
+				transport := client.transport.(*webSocketTransport)
+				transport.current = newWebSocketSession(conn, key, nil, "image-task")
+				request := &ChatCompletionRequest{Stream: stream, Messages: []Message{{Role: "user", ContentParts: []ContentPart{{Type: "image_url", ImageURL: &ImageURL{URL: original}}}}}}
+				before := mustMarshalString(t, request)
+				completion, err := client.Chat(ctx, request)
+				require.NoError(t, err)
+				if stream {
+					var content string
+					for chunk := range completion.Chunks {
+						content += chunk.Content
+					}
+					require.NoError(t, completion.Error)
+					assert.Equal(t, "image received", content)
+					assert.Equal(t, "stop", completion.FinishReason)
+				} else {
+					assert.Equal(t, "image received", completion.Content)
+					assert.Equal(t, "stop", completion.FinishReason)
+				}
+				assert.Equal(t, before, mustMarshalString(t, request))
+			})
+		}
+	}
+}
+
+// TestHTTPStreamRetryRequestID checks that both HTTP clients report the final
+// inference attempt after recovery, even when that attempt returns no ID.
+func TestHTTPStreamRetryRequestID(t *testing.T) {
+	for _, clientType := range []string{"Client", "SessionManager"} {
+		for _, outcome := range []struct {
+			name string
+			fail bool
+			id   string
+		}{
+			{"success with ID", false, "retry-success"},
+			{"success without ID", false, ""},
+			{"reopen error with ID", true, "retry-error"},
+			{"reopen error without ID", true, ""},
+		} {
+			t.Run(clientType+"/"+outcome.name, func(t *testing.T) {
+				state := newHTTPRecoveryTestServer(t)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var req dashScopeGatewayHTTPRequest
+					if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&req)) {
+						return
+					}
+					if req.Input["action"] == "key_negotiation" {
+						state.handleKeyNegotiation(w, r, req)
+						return
+					}
+					key := state.recordInferenceRequest(r, req)
+					state.mu.Lock()
+					n := state.inferences
+					state.mu.Unlock()
+					if n == 1 {
+						w.Header().Set("X-Request-Id", "initial")
+						w.Header().Set("Content-Type", "text/event-stream")
+						_, _ = fmt.Fprint(w, "event:error\n:HTTP_STATUS/422\ndata:{\"code\":\"UnprocessableEntity\",\"message\":\"Failed to decrypt request payload.\"}\n\n")
+						return
+					}
+					if outcome.fail {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusBadRequest)
+						assert.NoError(t, json.NewEncoder(w).Encode(dashScopeGatewayHTTPErrorResponse{Code: "InvalidParameter", Message: "invalid request", RequestID: outcome.id}))
+						return
+					}
+					if outcome.id != "" {
+						w.Header().Set("X-Request-Id", outcome.id)
+					}
+					state.writeStreamInference(w, key, "answer")
+				}))
+				defer server.Close()
+				req := &ChatCompletionRequest{Messages: []Message{{Role: "user", Content: "hello"}}, Stream: true}
+				var completion *ChatCompletion
+				var err error
+				if clientType == "SessionManager" {
+					manager := newSessionManagerForTest(t, server.URL, state, nil)
+					defer manager.Close()
+					completion, err = manager.Chat(context.Background(), "test-model", nil, req)
+				} else {
+					client, openErr := NewClient(&Options{Endpoint: server.URL + "/api/v1/services", APIKey: "test", Model: "test-model", DisableTransparencyReport: true})
+					require.NoError(t, openErr)
+					defer client.Close()
+					client.addPubKeyCache(state.serverPubKeyPEM, &AttestationResult{VerifiedAt: time.Now()})
+					completion, err = client.Chat(context.Background(), req)
+				}
+				require.NoError(t, err)
+				var chunks []string
+				for chunk := range completion.Chunks {
+					chunks = append(chunks, chunk.Content)
+				}
+				state.mu.Lock()
+				assert.Equal(t, 2, state.inferences)
+				state.mu.Unlock()
+				assert.Equal(t, "initial", completion.InitialRequestID)
+				assert.Equal(t, outcome.id, completion.RequestID)
+				if outcome.fail {
+					require.Error(t, completion.Error)
+					assert.Equal(t, outcome.id, RequestIDFromError(completion.Error))
+					assert.Empty(t, chunks)
+				} else {
+					require.NoError(t, completion.Error)
+					assert.Equal(t, []string{"answer"}, chunks)
+				}
+			})
+		}
+	}
 }
