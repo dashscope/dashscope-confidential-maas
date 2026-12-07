@@ -49,16 +49,18 @@ import (
 // real SessionManager and encrypted SSE decoder. No production TEE is involved.
 func TestHandlerStreamOutcomeLogging(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		toolName     string
-		wantError    string
-		writeFailure bool
-		interleaved  bool
+		name          string
+		toolName      string
+		wantError     string
+		writeFailure  bool
+		interleaved   bool
+		toolReference bool
 	}{
-		{"NamedTool", "lookup", "<nil>", false, false},
-		{"UnnamedTool", "", "tool call at index 0 is missing a non-empty name", false, false},
-		{"InterleavedTools", "lookup", "<nil>", false, true},
-		{"DownstreamFailureCancelsUpstream", "lookup", "failed to write content_block_delta: downstream disconnected", true, true},
+		{"NamedTool", "lookup", "<nil>", false, false, false},
+		{"UnnamedTool", "", "tool call at index 0 is missing a non-empty name", false, false, false},
+		{"InterleavedTools", "lookup", "<nil>", false, true, false},
+		{"DownstreamFailureCancelsUpstream", "lookup", "failed to write content_block_delta: downstream disconnected", true, true, false},
+		{"ToolReference", "get_weather", "<nil>", false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
@@ -73,7 +75,8 @@ func TestHandlerStreamOutcomeLogging(t *testing.T) {
 			cancelled := make(chan struct{})
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var request struct {
-					Input map[string]interface{} `json:"input"`
+					Input      map[string]interface{} `json:"input"`
+					Parameters map[string]interface{} `json:"parameters"`
 				}
 				require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
 				if request.Input["action"] == "key_negotiation" {
@@ -102,6 +105,30 @@ func TestHandlerStreamOutcomeLogging(t *testing.T) {
 				}
 				require.Equal(t, "inference", request.Input["action"])
 				key := <-keys
+				if tc.toolReference {
+					// Observe the actual SDK wire request, not just the converter output.
+					decrypt := func(value string) string {
+						data, err := base64.StdEncoding.DecodeString(value)
+						require.NoError(t, err)
+						plain, err := utils.DecryptWithAESGCM(data, key)
+						require.NoError(t, err)
+						return string(plain)
+					}
+					data, err := json.Marshal(request.Input["messages"])
+					require.NoError(t, err)
+					assert.NotContains(t, string(data), "get_weather")
+					assert.NotContains(t, string(data), "weather-secret")
+					var messages []sdk.Message
+					require.NoError(t, json.Unmarshal(data, &messages))
+					require.Len(t, messages, 3)
+					assert.Equal(t, "find-1", messages[2].ToolCallID)
+					assert.JSONEq(t, `{"name":"get_weather","description":"weather-secret","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}`, decrypt(messages[2].Content))
+					var tools []sdk.Tool
+					require.NoError(t, json.Unmarshal([]byte(decrypt(request.Parameters["tools"].(string))), &tools))
+					require.Len(t, tools, 2)
+					assert.Equal(t, "find_tools", tools[0].Function.Name)
+					assert.Equal(t, "get_weather", tools[1].Function.Name)
+				}
 				encrypt := func(value string) string {
 					if value == "" {
 						return ""
@@ -158,12 +185,20 @@ func TestHandlerStreamOutcomeLogging(t *testing.T) {
 			if tc.writeFailure {
 				writer = &toolStreamFailWriter{ResponseRecorder: rr, failOn: "input_json_delta", err: errors.New("downstream disconnected")}
 			}
-			(&handler{manager: manager}).ServeHTTP(writer, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"fixture","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"test"}]}`)))
+			body := `{"model":"fixture","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"test"}]}`
+			if tc.toolReference {
+				body = `{"model":"fixture","max_tokens":16,"stream":true,"tools":[{"name":"find_tools","input_schema":{}},{"name":"get_weather","description":"weather-secret","input_schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]},"defer_loading":true}],"messages":[{"role":"user","content":"weather"},{"role":"assistant","content":[{"type":"tool_use","id":"find-1","name":"find_tools","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"find-1","content":[{"type":"tool_reference","tool_name":"get_weather"}]}]}]}`
+			}
+			(&handler{manager: manager}).ServeHTTP(writer, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
 			manager.Close()
 			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 			assert.Contains(t, logs.String(), "request finished")
 			assert.Contains(t, logs.String(), "request_id=req-log-test")
 			assert.Contains(t, rr.Body.String(), `"id":"msg_req-log-test"`)
+			if tc.toolReference {
+				assert.Contains(t, rr.Body.String(), `"name":"get_weather"`)
+				assert.Contains(t, rr.Body.String(), "event: message_stop")
+			}
 			assert.Contains(t, logs.String(), "stream_error="+tc.wantError)
 			assert.Contains(t, logs.String(), "context_error=<nil>", "internal cancellation must not be reported as client cancellation")
 			if tc.writeFailure {
@@ -303,6 +338,38 @@ func TestMessagesRejectsStringThinkingBudget(t *testing.T) {
 	assert.Equal(t, "error", env.Type)
 	assert.Equal(t, "InvalidParameter", env.Error.Type)
 	assert.Equal(t, "thinking.budget_tokens must be an integer", env.Error.Message)
+}
+
+// TestMessagesRejectsInvalidMaxTokensType verifies field-specific errors before SDK invocation or SSE output.
+func TestMessagesRejectsInvalidMaxTokensType(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{name: "string", value: `"a"`},
+		{name: "fraction", value: `1.5`},
+		{name: "boolean", value: `true`},
+		{name: "object", value: `{}`},
+		{name: "array", value: `[]`},
+	}
+	for _, tt := range tests {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tt.name, stream), func(t *testing.T) {
+				body := fmt.Sprintf(`{"model":"test-model","messages":[{"role":"user","content":"hello"}],"max_tokens":%s,"stream":%t}`, tt.value, stream)
+				rr := httptest.NewRecorder()
+				(&handler{}).ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+
+				require.Equal(t, http.StatusBadRequest, rr.Code)
+				assert.Equal(t, "application/json", rr.Header().Get("Content-Type"))
+				env := decodeAnthropicError(t, rr)
+				assert.Equal(t, "error", env.Type)
+				assert.Equal(t, "InvalidParameter", env.Error.Type)
+				assert.Equal(t, "max_tokens must be an integer", env.Error.Message)
+				assert.NotEmpty(t, env.RequestID)
+				assert.Equal(t, "msg_"+env.RequestID, env.ID)
+			})
+		}
+	}
 }
 
 // TestMessagesRejectsStringStream verifies the field-specific error before SDK invocation.
@@ -479,11 +546,11 @@ func TestAnthropicCacheReadInputTokens(t *testing.T) {
 }
 
 func TestMapAnthropicUsageClampsInvalidCacheBreakdown(t *testing.T) {
-	usage := mapAnthropicUsage(sdk.TokenUsage{
+	usage := mapAnthropicUsage(&sdk.ChatCompletion{Usage: sdk.TokenUsage{
 		PromptTokens:        10,
 		CompletionTokens:    2,
 		PromptTokensDetails: map[string]interface{}{"cached_tokens": 11},
-	})
+	}})
 
 	assert.Zero(t, usage.InputTokens)
 	assert.Equal(t, 11, usage.CacheReadInputTokens)
@@ -594,6 +661,44 @@ func TestMessagesDoesNotReportOrdinaryReadFailureAsTooLarge(t *testing.T) {
 	assert.Equal(t, "failed to read request body", env.Error.Message)
 }
 
+func TestValidateMessagesRequestFieldsIgnoresOptionalPlatformFields(t *testing.T) {
+	// Accepted platform fields must not enter the Chat request.
+	for _, body := range []string{
+		`{"safeguards":[{"type":"dangerous_tool_use","classifier_context":{"permission_mode":"auto"}}]}`,
+		`{"diagnostics":{"previous_message_id":null}}`,
+		`{"diagnostics":{"previous_message_id":"msg_previous"}}`,
+		`{"speed":"fast","inference_geo":"us"}`,
+		`{"container":"container_id"}`,
+		`{"container":null}`,
+		`{"mcp_servers":[{"type":"url","name":"docs","url":"https://docs.example.com/mcp"}]}`,
+		`{"thread":{"type":"continue","previous_message_id":"msg_previous"}}`,
+		`{"top_logprobs":2}`,
+		`{"output_format":{"type":"json_schema","schema":{"type":"object"}}}`,
+	} {
+		require.NoError(t, validateMessagesRequestFields([]byte(body)), body)
+		var req anthropicRequest
+		require.NoError(t, json.Unmarshal([]byte(body), &req))
+		assert.Equal(t, anthropicRequest{}, req, body)
+	}
+}
+
+func TestMessagesRejectsTopLevelCacheControl(t *testing.T) {
+	// Distinguish an unsupported Anthropic option from an unknown field.
+	rr := httptest.NewRecorder()
+	body := `{"model":"test","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"cache_control":{"type":"ephemeral"}}`
+	(&handler{}).ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+	require.Equal(t, http.StatusBadRequest, rr.Code)
+	assert.Equal(t, `unsupported messages field "cache_control"`, decodeAnthropicError(t, rr).Error.Message)
+}
+
+func TestValidateMessagesRequestFieldsRejectsInvalidContainerTypes(t *testing.T) {
+	// Only string IDs and null are accepted as container values.
+	for _, value := range []string{`{"id":"container_id"}`, `[]`, `1`, `false`} {
+		err := validateMessagesRequestFields([]byte(`{"container":` + value + `}`))
+		require.ErrorContains(t, err, "CMaaS does not support container configuration objects")
+	}
+}
+
 func TestValidateMessagesRequestFieldsIgnoresLiteralExtraBody(t *testing.T) {
 	body := []byte(`{
 		"model": "served-model",
@@ -613,61 +718,106 @@ func TestValidateMessagesRequestFieldsIgnoresLiteralExtraBody(t *testing.T) {
 	assert.Equal(t, 1024, *req.Thinking.BudgetTokens)
 }
 
-func TestApplyMessageParametersForwardsStandardOutputConfigEffort(t *testing.T) {
-	req := anthropicRequest{
-		OutputConfig: json.RawMessage(`{"effort":"medium"}`),
+// TestMessagesEffortForwarding checks the JSON a caller can send to /v1/messages.
+func TestMessagesEffortForwarding(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want string
+	}{
+		{`{"reasoning_effort":"low"}`, ""},
+		{`{"reasoning_effort":{"unexpected":true}}`, ""},
+		{`{"reasoning_effort":"none","output_config":{"effort":"xhigh"}}`, "xhigh"},
+		{`{"reasoning_effort":[],"output_config":{"effort":"low"}}`, "low"},
+		{`{"output_config":{"effort":"medium"}}`, "medium"},
+		{`{"output_config":{"effort":"high"}}`, "high"},
+		{`{"output_config":{"effort":"high","format":null}}`, "high"},
+		{`{"output_config":{"effort":"max"}}`, "max"},
+		{`{"output_config":{"effort":null}}`, ""},
+		{`{"output_config":{"effort":""}}`, ""},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			body := []byte(tc.body)
+			require.NoError(t, validateMessagesRequestFields(body))
+			require.NoError(t, validateOutputConfig(body))
+			var req anthropicRequest
+			require.NoError(t, json.Unmarshal(body, &req))
+			var sdkReq sdk.ChatCompletionRequest
+			require.NoError(t, convertMessagesRequest(&req, &sdkReq))
+			assert.Empty(t, sdkReq.ChatTemplateKwargs)
+			if tc.want == "" {
+				assert.Nil(t, sdkReq.ReasoningEffort)
+				return
+			}
+			require.NotNil(t, sdkReq.ReasoningEffort)
+			assert.Equal(t, tc.want, *sdkReq.ReasoningEffort)
+		})
 	}
-	var sdkReq sdk.ChatCompletionRequest
-
-	require.NoError(t, applyMessageParameters(&req, &sdkReq))
-	require.NotNil(t, sdkReq.ReasoningEffort)
-	assert.Equal(t, "medium", *sdkReq.ReasoningEffort)
-	assert.Empty(t, sdkReq.ChatTemplateKwargs)
 }
 
-func TestApplyMessageParametersMapsXHighEffortToSGLangMax(t *testing.T) {
-	req := anthropicRequest{
-		OutputConfig: json.RawMessage(`{"effort":"xhigh"}`),
+// Explicit text uses the default Chat output format.
+func TestMessagesTextOutputFormat(t *testing.T) {
+	body := []byte(`{"output_config":{"format":{"type":"text"}}}`)
+	require.NoError(t, validateOutputConfig(body))
+	var req anthropicRequest
+	require.NoError(t, json.Unmarshal(body, &req))
+	var chat sdk.ChatCompletionRequest
+	require.NoError(t, convertMessagesRequest(&req, &chat))
+	assert.Nil(t, chat.ResponseFormat)
+}
+
+// A format object must select an output type before inference.
+func TestMessagesRequiresOutputFormatType(t *testing.T) {
+	for _, format := range []string{`{}`, `{"schema":{"type":"integer"}}`, `{"type":""}`, `{"type":null}`} {
+		t.Run(format, func(t *testing.T) {
+			body := `{"model":"test","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"output_config":{"format":` + format + `}}`
+			rr := httptest.NewRecorder()
+			(&handler{}).ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+			require.Equal(t, http.StatusBadRequest, rr.Code)
+			apiErr := decodeAnthropicError(t, rr).Error
+			assert.Equal(t, "InvalidParameter", apiErr.Type)
+			assert.Equal(t, "output_config.format.type is required", apiErr.Message)
+		})
 	}
-	var sdkReq sdk.ChatCompletionRequest
-
-	require.NoError(t, applyMessageParameters(&req, &sdkReq))
-	require.NotNil(t, sdkReq.ReasoningEffort)
-	assert.Equal(t, "max", *sdkReq.ReasoningEffort)
 }
 
-func TestApplyMessageParametersMergesCompatibleReasoningEffort(t *testing.T) {
-	compatEffort := "high"
-	req := anthropicRequest{
-		ReasoningEffort: &compatEffort,
-		OutputConfig:    json.RawMessage(`{"effort":"high"}`),
+func TestMessagesPreservesOutputSchemaRootTypes(t *testing.T) {
+	for _, tc := range []struct{ name, schema string }{
+		{"array", `{"type":"array","items":{"type":"string"},"minItems":1}`},
+		{"string", `{"type":"string","enum":["marker"]}`},
+		{"integer", `{"type":"integer","enum":[42]}`},
+		{"number", `{"type":"number","enum":[1.5]}`},
+		{"boolean", `{"type":"boolean"}`},
+		{"null", `{"type":"null"}`},
+		{"object", `{"type":"object","properties":{"value":{"type":"string"}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"output_config":{"format":{"type":"json_schema","schema":` + tc.schema + `}}}`)
+			require.NoError(t, validateOutputConfig(body))
+			var req anthropicRequest
+			require.NoError(t, json.Unmarshal(body, &req))
+			var chat sdk.ChatCompletionRequest
+			require.NoError(t, convertMessagesRequest(&req, &chat))
+			assert.JSONEq(t, `{"type":"json_schema","json_schema":{"name":"output","strict":false,"schema":`+tc.schema+`}}`, string(chat.ResponseFormat))
+		})
 	}
-	var sdkReq sdk.ChatCompletionRequest
-
-	require.NoError(t, applyMessageParameters(&req, &sdkReq))
-	require.NotNil(t, sdkReq.ReasoningEffort)
-	assert.Equal(t, "high", *sdkReq.ReasoningEffort)
 }
 
-func TestApplyMessageParametersRejectsConflictingReasoningEffort(t *testing.T) {
-	compatEffort := "low"
-	req := anthropicRequest{
-		ReasoningEffort: &compatEffort,
-		OutputConfig:    json.RawMessage(`{"effort":"high"}`),
+// TestMessagesRejectsInvalidOutputEffort verifies validation runs before inference.
+func TestMessagesRejectsInvalidOutputEffort(t *testing.T) {
+	for _, effort := range []string{`"none"`, `"minimal"`, `"adaptive"`, `{}`, `7`} {
+		t.Run(effort, func(t *testing.T) {
+			body := `{"model":"test","messages":[{"role":"user","content":"hi"}],"max_tokens":16,"reasoning_effort":"low","output_config":{"effort":` + effort + `}}`
+			rr := httptest.NewRecorder()
+			(&handler{}).ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+			require.Equal(t, http.StatusBadRequest, rr.Code)
+			apiErr := decodeAnthropicError(t, rr).Error
+			assert.Equal(t, "InvalidParameter", apiErr.Type)
+			assert.Contains(t, apiErr.Message, "effort")
+		})
 	}
-
-	err := applyMessageParameters(&req, &sdk.ChatCompletionRequest{})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "reasoning_effort conflicts with output_config.effort")
 }
 
-func TestValidateOutputConfigRejectsInvalidEffort(t *testing.T) {
-	err := validateOutputConfig([]byte(`{"output_config":{"effort":"adaptive"}}`))
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "output_config.effort")
-}
-
-func TestApplyMessageParametersValidatesThinkingBudgetShape(t *testing.T) {
+func TestMessagesRejectsInvalidThinkingBudget(t *testing.T) {
 	zero := 0
 	belowMinimum := 1023
 	minimum := 1024
@@ -700,7 +850,7 @@ func TestApplyMessageParametersValidatesThinkingBudgetShape(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := applyMessageParameters(
+			err := convertMessagesRequest(
 				&anthropicRequest{Thinking: tt.thinking},
 				&sdk.ChatCompletionRequest{},
 			)
@@ -710,7 +860,7 @@ func TestApplyMessageParametersValidatesThinkingBudgetShape(t *testing.T) {
 	}
 }
 
-func TestApplyMessageParametersAcceptsValidThinkingBudgetShapes(t *testing.T) {
+func TestMessagesAcceptsValidThinkingBudget(t *testing.T) {
 	legacyBudget := 100
 	minimum := 1024
 	tests := []struct {
@@ -751,7 +901,7 @@ func TestApplyMessageParametersAcceptsValidThinkingBudgetShapes(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var sdkReq sdk.ChatCompletionRequest
-			require.NoError(t, applyMessageParameters(
+			require.NoError(t, convertMessagesRequest(
 				&anthropicRequest{Thinking: tt.thinking},
 				&sdkReq,
 			))
@@ -763,6 +913,59 @@ func TestApplyMessageParametersAcceptsValidThinkingBudgetShapes(t *testing.T) {
 	}
 }
 
+func TestBuildSDKMessagesReplaysThinking(t *testing.T) {
+	// Replay both a proxy response and a saved block without a signature.
+	rr := httptest.NewRecorder()
+	(&handler{}).writeResponse(rr, &sdk.ChatCompletion{
+		ReasoningContent: "先检查。\n  ", Content: "answer",
+	}, "msg_test", "", "test-model", false)
+	var response anthropicMessage
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &response))
+	assert.JSONEq(t, `[{"type":"thinking","thinking":"先检查。\n  ","signature":""},{"type":"text","text":"answer"}]`, string(response.Content))
+
+	messages, err := buildSDKMessages(nil, []anthropicMessage{
+		{Role: "user", Content: json.RawMessage(`"question"`)},
+		response,
+		{Role: "user", Content: json.RawMessage(`"follow-up"`)},
+		{Role: "assistant", Content: json.RawMessage(`[{"type":"thinking","thinking":"old unsigned block"}]`)},
+	}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []sdk.Message{
+		{Role: "user", Content: "question"},
+		{Role: "assistant", ReasoningContent: "先检查。\n  ", Content: "answer"},
+		{Role: "user", Content: "follow-up"},
+		{Role: "assistant", ReasoningContent: "old unsigned block"},
+	}, messages)
+}
+
+func TestBuildSDKMessagesThinkingBoundaries(t *testing.T) {
+	// Ignored thinking blocks must not discard valid text or tool results.
+	content := json.RawMessage(`[
+		{"type":"thinking","thinking":"summary","signature":"opaque"},
+		{"type":"thinking"},
+		{"type":"thinking","thinking":null},
+		{"type":"thinking","thinking":{}},
+		{"type":"thinking","thinking":"","signature":""},
+		{"type":"text","text":"visible"}
+	]`)
+	messages, err := buildSDKMessages(nil, []anthropicMessage{{Role: "assistant", Content: content}}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []sdk.Message{{Role: "assistant", Content: "visible", ReasoningContent: "summary"}}, messages)
+
+	messages, err = buildSDKMessages(content, []anthropicMessage{
+		{Role: "system", Content: content}, {Role: "user", Content: content},
+		{Role: "user", Content: json.RawMessage(`[{"type":"thinking","thinking":"skip"},{"type":"tool_result","tool_use_id":"call","content":"ok"}]`)},
+	}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []sdk.Message{
+		{Role: "system", Content: "visible\n\nvisible"}, {Role: "user", Content: "visible"},
+		{Role: "tool", ToolCallID: "call", Content: "ok"},
+	}, messages)
+
+	_, err = buildSDKMessages(nil, []anthropicMessage{{Role: "assistant", Content: json.RawMessage(`[{"type":"redacted_thinking","data":"opaque"}]`)}}, nil)
+	require.ErrorContains(t, err, "is not supported")
+}
+
 func TestBuildSDKMessagesDoesNotInsertEmptyMessagesAroundToolResult(t *testing.T) {
 	messages := []anthropicMessage{
 		{Role: "user", Content: json.RawMessage(`"What is the weather?"`)},
@@ -770,7 +973,7 @@ func TestBuildSDKMessagesDoesNotInsertEmptyMessagesAroundToolResult(t *testing.T
 		{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"toolu_001","content":"sunny"}]`)},
 	}
 
-	got, err := buildSDKMessages(nil, messages)
+	got, err := buildSDKMessages(nil, messages, nil)
 	require.NoError(t, err)
 	require.Len(t, got, 3)
 	assert.Equal(t, "user", got[0].Role)
@@ -787,6 +990,18 @@ func TestTranslateAnthropicToolsNormalizesEmptyInputSchema(t *testing.T) {
 	require.Len(t, tools, 1)
 	assert.Equal(t, "object", tools[0].Function.Parameters["type"])
 	assert.Equal(t, map[string]interface{}{}, tools[0].Function.Parameters["properties"])
+}
+
+func TestTranslateAnthropicToolsSkipsMCPToolset(t *testing.T) {
+	// Preserve the order and validation of local tools mixed with a remote toolset.
+	tools, err := translateAnthropicTools(json.RawMessage(`[{"name":"lookup"},{"type":"mcp_toolset","mcp_server_name":"docs"},{"name":"summarize"}]`))
+	require.NoError(t, err)
+	require.Len(t, tools, 2)
+	assert.Equal(t, "lookup", tools[0].Function.Name)
+	assert.Equal(t, "summarize", tools[1].Function.Name)
+
+	_, err = translateAnthropicTools(json.RawMessage(`[{"type":"mcp_toolset","mcp_server_name":"docs"},{}]`))
+	require.ErrorContains(t, err, "tools[1] missing name")
 }
 
 // TestRequestsPassThroughAPIKey verifies credential adaptation, rejection and fixed-key compatibility on both paths.
@@ -1052,7 +1267,7 @@ func TestBuildSDKMessagesPreservesImages(t *testing.T) {
 				{Role: "user", Content: json.RawMessage(`"What changed?"`)},
 			}
 			original := append([]byte(nil), input[0].Content...)
-			got, err := buildSDKMessages(json.RawMessage(`"system text"`), input)
+			got, err := buildSDKMessages(json.RawMessage(`"system text"`), input, nil)
 			require.NoError(t, err)
 			require.Len(t, got, 4)
 			assert.Equal(t, "system text", got[0].Content)
@@ -1086,7 +1301,7 @@ func TestBuildSDKMessagesPreservesToolResultImages(t *testing.T) {
 			got, err := buildSDKMessages(nil, []anthropicMessage{
 				{Role: "assistant", Content: json.RawMessage(`[{"type":"tool_use","id":"call-a","name":"read_image","input":{"path":"a.png"}},{"type":"tool_use","id":"call-b","name":"read_image","input":{"path":"b.png"}}]`)},
 				{Role: "user", Content: json.RawMessage(`[` + image + `,{"type":"tool_result","tool_use_id":"call-a","content":[{"type":"text","text":"first"},` + image + `,{"type":"text","text":"last"}]},{"type":"tool_result","tool_use_id":"call-b","content":[` + image + `]},{"type":"text","text":"compare"},` + image + `]`)},
-			})
+			}, nil)
 			require.NoError(t, err)
 			require.Len(t, got, 5)
 			assert.Equal(t, []string{"assistant", "user", "tool", "tool", "user"}, []string{got[0].Role, got[1].Role, got[2].Role, got[3].Role, got[4].Role})
@@ -1107,11 +1322,192 @@ func TestBuildSDKMessagesPreservesToolResultImages(t *testing.T) {
 	}
 }
 
+func TestBuildSDKMessagesPreservesToolResultDocument(t *testing.T) {
+	// Keep the document in the tool reply, in order with surrounding text.
+	input := []anthropicMessage{{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"read_1","content":[{"type":"text","text":"before:"},{"type":"document","title":"Record","source":{"type":"text","media_type":"text/plain","data":"line 1\nline 2"}},{"type":"text","text":":after"}]}]`)}}
+	got, err := buildSDKMessages(nil, input, nil)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "tool", got[0].Role)
+	assert.Equal(t, "read_1", got[0].ToolCallID)
+	assert.Equal(t, "before:Document: Record\n\nline 1\nline 2:after", got[0].Content)
+}
+
+func TestBuildSDKMessagesRejectsInvalidToolResultDocument(t *testing.T) {
+	for _, source := range []string{
+		`{"type":"content","content":"text"}`, `{"type":"url"}`, `{"type":"base64"}`, `{"type":"file"}`,
+		`{"type":"text","media_type":"application/pdf","data":"abc"}`, `{"type":"text","media_type":"text/plain","data":null}`,
+	} {
+		t.Run(source, func(t *testing.T) {
+			input := []anthropicMessage{{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"read_1","content":[{"type":"document","source":` + source + `}]}]`)}}
+			_, err := buildSDKMessages(nil, input, nil)
+			require.ErrorContains(t, err, "messages[0].content[0].content[0].source")
+		})
+	}
+}
+
+func TestBuildSDKMessagesRejectsNestedDocument(t *testing.T) {
+	// A document inside a content-block source is not a tool result.
+	input := []anthropicMessage{{Role: "user", Content: json.RawMessage(`[{"type":"document","source":{"type":"content","content":[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"nested"}}]}}]`)}}
+	_, err := buildSDKMessages(nil, input, nil)
+	require.ErrorContains(t, err, `type "document" is not supported`)
+}
+
+func TestBuildSDKMessagesPreservesToolSearchResult(t *testing.T) {
+	// Only retrieved data goes into the tool reply, in its original order.
+	const fields = `"source":"kb://record","title":"Record","content":[{"type":"text","text":"first"},{"type":"text","text":"second"}]`
+	for _, citations := range []string{"", `,"citations":{"enabled":false}`, `,"citations":{"enabled":true}`} {
+		input := []anthropicMessage{{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"read_1","content":[
+			{"type":"text","text":"before"},{"type":"search_result",` + fields + citations + `},{"type":"text","text":"after"}]}]`)}}
+		got, err := buildSDKMessages(nil, input, nil)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Equal(t, "tool", got[0].Role)
+		assert.Equal(t, "read_1", got[0].ToolCallID)
+		lines := strings.Split(got[0].Content, "\n")
+		require.Len(t, lines, 3)
+		assert.Equal(t, "before", lines[0])
+		assert.JSONEq(t, "{"+fields+"}", lines[1])
+		assert.Equal(t, "after", lines[2])
+	}
+}
+
+func TestBuildSDKMessagesPreservesPartialSearchResults(t *testing.T) {
+	// Preserve supplied JSON values, including nulls, and leave missing fields out.
+	for _, fields := range []string{
+		`"content":[{"type":"text","text":""},{"type":"text","text":"record"}]`,
+		`"source":null,"title":123,"content":"record"`,
+		`"source":"kb://record"`,
+	} {
+		input := []anthropicMessage{{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"read_1","content":[{"type":"search_result",` + fields + `}]}]`)}}
+		got, err := buildSDKMessages(nil, input, nil)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.JSONEq(t, "{"+fields+"}", got[0].Content)
+	}
+}
+
+func TestBuildSDKMessagesRejectsSearchResultInOrdinaryMessage(t *testing.T) {
+	input := []anthropicMessage{{Role: "user", Content: json.RawMessage(`[{"type":"search_result","source":"kb://record","title":"Record","content":[{"type":"text","text":"ok"}]}]`)}}
+	_, err := buildSDKMessages(nil, input, nil)
+	require.ErrorContains(t, err, `type "search_result" is not supported`)
+}
+
+func TestBuildSDKMessagesPreservesToolReferences(t *testing.T) {
+	// Preserve reference names, mixed content order, and tool-call associations across turns.
+	for _, withImage := range []bool{false, true} {
+		t.Run(fmt.Sprintf("image=%t", withImage), func(t *testing.T) {
+			image := ""
+			if withImage {
+				image = `,{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGVsbG8="}}`
+			}
+			input := []anthropicMessage{
+				{Role: "assistant", Content: json.RawMessage(`[{"type":"tool_use","id":"find-1","name":"find_tools","input":{"query":"weather"}}]`)},
+				{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"find-1","content":[{"type":"text","text":"before"},{"type":"tool_reference","tool_name":"get_weather","cache_control":{"type":"ephemeral"}}` + image + `,{"type":"tool_reference","tool_name":"get_time"},{"type":"text","text":"after"}]}]`)},
+				{Role: "assistant", Content: json.RawMessage(`[{"type":"tool_use","id":"weather-1","name":"get_weather","input":{"city":"Hangzhou"}}]`)},
+				{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"weather-1","content":"sunny"}]`)},
+			}
+			tools := json.RawMessage(`[{"name":"get_weather","description":"Weather lookup","input_schema":{"type":"object"}},{"name":"get_time","description":"Time lookup","input_schema":{"type":"object"}}]`)
+			original := append([]byte(nil), input[1].Content...)
+			var converted sdk.ChatCompletionRequest
+			require.NoError(t, convertMessagesRequest(&anthropicRequest{Messages: input, Tools: tools}, &converted))
+			got := converted.Messages
+			require.Len(t, got, 4)
+			assert.Equal(t, "tool", got[1].Role)
+			assert.Equal(t, "find-1", got[1].ToolCallID)
+			weather := `{"name":"get_weather","description":"Weather lookup","parameters":{"type":"object"}}`
+			clock := `{"name":"get_time","description":"Time lookup","parameters":{"type":"object"}}`
+			if withImage {
+				require.Len(t, got[1].ContentParts, 5)
+				assert.Equal(t, sdk.ContentPart{Type: "text", Text: "before"}, got[1].ContentParts[0])
+				assert.JSONEq(t, weather, got[1].ContentParts[1].Text)
+				assert.Equal(t, sdk.ContentPart{Type: "image_url", ImageURL: &sdk.ImageURL{URL: "data:image/png;base64,aGVsbG8="}}, got[1].ContentParts[2])
+				assert.JSONEq(t, clock, got[1].ContentParts[3].Text)
+				assert.Equal(t, sdk.ContentPart{Type: "text", Text: "after"}, got[1].ContentParts[4])
+			} else {
+				assert.Equal(t, "before\n"+weather+"\n\n"+clock+"\nafter", got[1].Content)
+			}
+			assert.Equal(t, "get_weather", got[2].ToolCalls[0].Function.Name)
+			assert.JSONEq(t, `{"city":"Hangzhou"}`, got[2].ToolCalls[0].Function.Arguments)
+			assert.Equal(t, "weather-1", got[3].ToolCallID)
+			assert.Equal(t, "sunny", got[3].Content)
+			assert.Equal(t, original, []byte(input[1].Content))
+		})
+	}
+}
+
+// TestToolReferenceKeepsOtherTools checks that resolving a reference preserves the caller's tool list.
+func TestToolReferenceKeepsOtherTools(t *testing.T) {
+	var req anthropicRequest
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"tools": [
+			{"name":"find_tools","input_schema":{"type":"object"}},
+			{"name":"lookup","input_schema":{"type":"object"}},
+			{"name":"unreferenced","input_schema":{"type":"object"},"defer_loading":true}
+		],
+		"messages": [
+			{"role":"assistant","content":[{"type":"tool_use","id":"find-1","name":"find_tools","input":{}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"find-1","content":[{"type":"tool_reference","tool_name":"lookup"}]}]}
+		]
+	}`), &req))
+	var converted sdk.ChatCompletionRequest
+	require.NoError(t, convertMessagesRequest(&req, &converted))
+	require.Len(t, converted.Tools, 3)
+	assert.Equal(t, "unreferenced", converted.Tools[2].Function.Name)
+	require.Len(t, converted.Messages, 2)
+	assert.JSONEq(t, `{"name":"lookup","parameters":{"type":"object"}}`, converted.Messages[1].Content)
+}
+
+// Messages, top_k and tools report validation errors in their original order.
+func TestMessagesValidationOrder(t *testing.T) {
+	for _, tc := range []struct{ name, content, tools, topK, want string }{
+		{"MisplacedReference", `[{"type":"tool_reference","tool_name":"lookup"}]`, `[]`, "-1", "place it inside tool_result.content"},
+		{"InvalidMessageAndTools", `[{"type":"other"}]`, `{}`, "-1", `type "other" is not supported`},
+		{"InvalidTopKAndTools", `"test"`, `{}`, "-1", "top_k must be a non-negative integer"},
+		{"ValidReferenceWithInvalidSiblingTool", `[{"type":"tool_result","tool_use_id":"search","content":[{"type":"tool_reference","tool_name":"lookup"}]}]`, `[{"name":"find_tools","input_schema":{}},{"name":"lookup","input_schema":{}},{"input_schema":{}}]`, "1", "tools[2] missing name"},
+		{"MisplacedReferenceWithInvalidTools", `[{"type":"tool_reference","tool_name":"lookup"}]`, `{}`, "1", "place it inside tool_result.content"},
+		{"InvalidTools", `"test"`, `{}`, "1", "tools must be an array"},
+		{"ReferenceWithoutDefinitions", `[{"type":"tool_result","tool_use_id":"search","content":[{"type":"tool_reference","tool_name":"lookup"}]}]`, `null`, "1", `tool_name "lookup" has no matching definition in tools`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"model":"test","max_tokens":16,"top_k":%s,"tools":%s,"messages":[{"role":"user","content":%s}]}`, tc.topK, tc.tools, tc.content)
+			rr := httptest.NewRecorder()
+			(&handler{}).ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+			require.Equal(t, http.StatusBadRequest, rr.Code)
+			assert.Contains(t, decodeAnthropicError(t, rr).Error.Message, tc.want)
+		})
+	}
+}
+
+func TestMessagesRejectsInvalidToolReferences(t *testing.T) {
+	// Reject malformed names and unsupported block locations before SDK invocation in both response modes.
+	for _, stream := range []bool{false, true} {
+		for _, tc := range []struct{ name, content, want string }{
+			{"MissingName", `[{"type":"tool_result","tool_use_id":"find-1","content":[{"type":"tool_reference"}]}]`, "tool_name must be a non-empty string"},
+			{"NullName", `[{"type":"tool_result","tool_use_id":"find-1","content":[{"type":"tool_reference","tool_name":null}]}]`, "tool_name must be a non-empty string"},
+			{"WrongNameType", `[{"type":"tool_result","tool_use_id":"find-1","content":[{"type":"tool_reference","tool_name":123}]}]`, "tool_name must be a non-empty string"},
+			{"BlankName", `[{"type":"tool_result","tool_use_id":"find-1","content":[{"type":"tool_reference","tool_name":" "}]}]`, "tool_name must be a non-empty string"},
+			{"Unresolved", `[{"type":"tool_result","tool_use_id":"find-1","content":[{"type":"tool_reference","tool_name":"unknown"}]}]`, `tool_name "unknown" has no matching definition in tools`},
+			{"TopLevel", `[{"type":"tool_reference","tool_name":"get_weather"}]`, `messages[0].content[0] type "tool_reference" is not supported here; place it inside tool_result.content`},
+			{"Document", `[{"type":"document","source":{"type":"content","content":[{"type":"tool_reference","tool_name":"get_weather"}]}}]`, `type "tool_reference" is not supported`},
+			{"OtherType", `[{"type":"tool_result","tool_use_id":"find-1","content":[{"type":"unknown"}]}]`, `type "unknown" is not supported`},
+		} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				body := fmt.Sprintf(`{"model":"test","max_tokens":16,"tools":[{"name":"get_weather","input_schema":{"type":"object"}}],"stream":%t,"messages":[{"role":"user","content":%s}]}`, stream, tc.content)
+				rr := httptest.NewRecorder()
+				(&handler{}).ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+				require.Equal(t, http.StatusBadRequest, rr.Code)
+				assert.Contains(t, decodeAnthropicError(t, rr).Error.Message, tc.want)
+			})
+		}
+	}
+}
+
 // TestBuildSDKMessagesKeepsTextOnlyContent preserves existing text and empty tool results.
 func TestBuildSDKMessagesKeepsTextOnlyContent(t *testing.T) {
 	for _, content := range []string{`"ab"`, `[{"type":"text","text":"a"},{"type":"text","text":"b"}]`, `[]`, `null`} {
 		t.Run(content, func(t *testing.T) {
-			got, err := buildSDKMessages(nil, []anthropicMessage{{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"call-a","content":` + content + `}]`)}})
+			got, err := buildSDKMessages(nil, []anthropicMessage{{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"call-a","content":` + content + `}]`)}}, nil)
 			require.NoError(t, err)
 			require.Len(t, got, 1)
 			assert.Nil(t, got[0].ContentParts)
@@ -1123,7 +1519,7 @@ func TestBuildSDKMessagesKeepsTextOnlyContent(t *testing.T) {
 			}
 		})
 	}
-	got, err := buildSDKMessages(nil, []anthropicMessage{{Role: "user", Content: json.RawMessage(`[{"type":"text","text":"a"},{"type":"document","source":{"type":"content","content":[{"type":"text","text":"b"},{"type":"text","text":"c"}]}}]`)}})
+	got, err := buildSDKMessages(nil, []anthropicMessage{{Role: "user", Content: json.RawMessage(`[{"type":"text","text":"a"},{"type":"document","source":{"type":"content","content":[{"type":"text","text":"b"},{"type":"text","text":"c"}]}}]`)}}, nil)
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	assert.Equal(t, "abc", got[0].Content)
@@ -1197,11 +1593,11 @@ func TestMessagesRejectsInvalidImagesBeforeSDK(t *testing.T) {
 // TestBuildSDKMessagesRejectsImagesInTextOnlyFields preserves system and document boundaries.
 func TestBuildSDKMessagesRejectsImagesInTextOnlyFields(t *testing.T) {
 	image := `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YQ=="}}`
-	_, err := buildSDKMessages(json.RawMessage(`[`+image+`]`), nil)
+	_, err := buildSDKMessages(json.RawMessage(`[`+image+`]`), nil, nil)
 	require.ErrorContains(t, err, "only text blocks")
-	_, err = buildSDKMessages(nil, []anthropicMessage{{Role: "system", Content: json.RawMessage(`[` + image + `]`)}})
+	_, err = buildSDKMessages(nil, []anthropicMessage{{Role: "system", Content: json.RawMessage(`[` + image + `]`)}}, nil)
 	require.ErrorContains(t, err, "only text blocks")
-	_, err = buildSDKMessages(nil, []anthropicMessage{{Role: "user", Content: json.RawMessage(`[{"type":"document","source":{"type":"content","content":[` + image + `]}}]`)}})
+	_, err = buildSDKMessages(nil, []anthropicMessage{{Role: "user", Content: json.RawMessage(`[{"type":"document","source":{"type":"content","content":[` + image + `]}}]`)}}, nil)
 	require.ErrorContains(t, err, "supports only text blocks")
 }
 
@@ -1229,7 +1625,7 @@ func TestBuildSDKMessagesDoesNotForwardUnnamedToolUsePair(t *testing.T) {
 			messages, err := buildSDKMessages(nil, []anthropicMessage{
 				{Role: "assistant", Content: content},
 				{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"call_weather","content":"sunny"},{"type":"tool_result","tool_use_id":"call_time","content":"12:00"}]`)},
-			})
+			}, nil)
 			invalid := strings.TrimSpace(tt.name) == ""
 			if invalid && err != nil {
 				return // Rejecting invalid history prevents any backend request.
@@ -1313,11 +1709,13 @@ func TestAnthropicMessagesRejectsInvalidToolNamesBeforeBackend(t *testing.T) {
 // not by backend tool index or tool ID. Only the start event supplies ID/name;
 // input_json_delta events supply argument fragments, never missing metadata.
 type toolStreamBlock struct {
-	Type  string          `json:"type"`
-	ID    string          `json:"id,omitempty"`
-	Name  string          `json:"name,omitempty"`
-	Input json.RawMessage `json:"input,omitempty"`
-	Text  string          `json:"text,omitempty"`
+	Type      string          `json:"type"`
+	ID        string          `json:"id,omitempty"`
+	Name      string          `json:"name,omitempty"`
+	Input     json.RawMessage `json:"input,omitempty"`
+	Text      string          `json:"text,omitempty"`
+	Thinking  string          `json:"thinking,omitempty"`
+	Signature *string         `json:"signature,omitempty"`
 }
 
 func collectToolStreamBlocks(t *testing.T, body string) []toolStreamBlock {
@@ -1328,6 +1726,7 @@ func collectToolStreamBlocks(t *testing.T, body string) []toolStreamBlock {
 	active := make(map[int]bool)
 	startedTool := false
 	nextStopIndex := 0
+	signatureIndex := -1
 	var eventTypes []string
 	for _, frame := range strings.Split(strings.TrimSpace(body), "\n\n") {
 		lines := strings.Split(frame, "\n")
@@ -1339,17 +1738,29 @@ func collectToolStreamBlocks(t *testing.T, body string) []toolStreamBlock {
 			Index        int             `json:"index"`
 			ContentBlock toolStreamBlock `json:"content_block"`
 			Delta        struct {
-				Type        string `json:"type"`
-				PartialJSON string `json:"partial_json"`
-				Text        string `json:"text"`
-				StopReason  string `json:"stop_reason"`
+				Type        string  `json:"type"`
+				PartialJSON string  `json:"partial_json"`
+				Text        string  `json:"text"`
+				Thinking    string  `json:"thinking"`
+				Signature   *string `json:"signature"`
+				StopReason  string  `json:"stop_reason"`
 			} `json:"delta"`
 		}
 		require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(lines[1], "data: ")), &event))
 		require.Equal(t, strings.TrimPrefix(lines[0], "event: "), event.Type)
 		eventTypes = append(eventTypes, event.Type)
+		if signatureIndex >= 0 {
+			require.Equal(t, "content_block_stop", event.Type)
+			require.Equal(t, signatureIndex, event.Index)
+		}
 		switch event.Type {
 		case "content_block_start":
+			if event.ContentBlock.Type == "thinking" {
+				require.NotNil(t, event.ContentBlock.Signature)
+				assert.Empty(t, *event.ContentBlock.Signature)
+			} else {
+				assert.Nil(t, event.ContentBlock.Signature)
+			}
 			if !startedTool {
 				require.Empty(t, active, "close the preceding ordinary block before starting block %d", event.Index)
 			}
@@ -1373,11 +1784,23 @@ func collectToolStreamBlocks(t *testing.T, body string) []toolStreamBlock {
 			case "text_delta":
 				require.Equal(t, "text", blocks[position].Type)
 				blocks[position].Text += event.Delta.Text
+			case "thinking_delta":
+				require.Equal(t, "thinking", blocks[position].Type)
+				blocks[position].Thinking += event.Delta.Thinking
+			case "signature_delta":
+				require.Equal(t, "thinking", blocks[position].Type)
+				require.NotNil(t, event.Delta.Signature)
+				assert.Empty(t, *event.Delta.Signature)
+				signatureIndex = event.Index
 			}
 		case "content_block_stop":
 			require.Equal(t, nextStopIndex, event.Index, "clients consuming completed blocks must receive them in message order")
 			nextStopIndex++
 			require.True(t, active[event.Index], "stop targets a closed or unstarted block")
+			if blocks[positions[event.Index]].Type == "thinking" {
+				require.Equal(t, event.Index, signatureIndex, "thinking must end with a signature_delta")
+			}
+			signatureIndex = -1
 			if input, exists := arguments[event.Index]; exists {
 				blocks[positions[event.Index]].Input = json.RawMessage(input)
 			}
@@ -1396,7 +1819,7 @@ func collectToolStreamBlocks(t *testing.T, body string) []toolStreamBlock {
 	return blocks
 }
 
-func assertToolStreamHistoryRoundTrip(t *testing.T, blocks []toolStreamBlock, want []sdk.ToolCall) {
+func assertToolStreamHistoryRoundTrip(t *testing.T, blocks []toolStreamBlock, want []sdk.ToolCall) sdk.Message {
 	t.Helper()
 	content, err := json.Marshal(blocks)
 	require.NoError(t, err)
@@ -1411,7 +1834,7 @@ func assertToolStreamHistoryRoundTrip(t *testing.T, blocks []toolStreamBlock, wa
 	messages, err := buildSDKMessages(nil, []anthropicMessage{
 		{Role: "assistant", Content: content},
 		{Role: "user", Content: resultContent},
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Len(t, messages, 1+len(want))
 	assert.Equal(t, "assistant", messages[0].Role)
@@ -1438,6 +1861,7 @@ func assertToolStreamHistoryRoundTrip(t *testing.T, blocks []toolStreamBlock, wa
 	for i, call := range want {
 		assert.Equal(t, call.Function.Name, history.ToolCalls[i].Function.Name)
 	}
+	return messages[0]
 }
 
 // TestAnthropicStreamToolCallAssembly replays backend chunks into the real SSE
@@ -1650,14 +2074,12 @@ func TestAnthropicStreamPreservesFirstAppearanceOrder(t *testing.T) {
 	assert.Equal(t, `{"a":1}`, string(blocks[2].Input))
 	assert.Equal(t, "between", blocks[4].Text)
 	assert.Equal(t, "after", blocks[7].Text)
-	// Reasoning must survive too, not just tool metadata and text.
-	body := rr.Body.String()
-	assert.Contains(t, body, `"thinking":"reconsider"`)
-	assert.Contains(t, body, `"thinking":"fallback"`)
-	assertToolStreamHistoryRoundTrip(t, blocks, []sdk.ToolCall{
+	history := assertToolStreamHistoryRoundTrip(t, blocks, []sdk.ToolCall{
 		{ID: "call_a", Type: "function", Function: sdk.FunctionCall{Name: "first", Arguments: `{"a":1}`}},
 		{ID: "call_b", Type: "function", Function: sdk.FunctionCall{Name: "second", Arguments: `{}`}},
 	})
+	assert.Equal(t, "planreconsiderfallback", history.ReasoningContent)
+	assert.Equal(t, "beforebetweenafter", history.Content)
 }
 
 // Flush snapshots cross the goroutine boundary via a channel. The test never
@@ -2126,6 +2548,11 @@ func TestMessagesStreamGatewayID(t *testing.T) {
 			require.ErrorIs(t, err, tc.err)
 			frames := strings.Split(rr.Body.String(), "\n\n")
 			require.Contains(t, frames[0], `"id":"msg_`+tc.want+`"`)
+			if tc.requestID == "" {
+				assert.NotContains(t, rr.Result().Header, "x-request-id")
+			} else {
+				assert.Equal(t, []string{tc.want}, rr.Result().Header["x-request-id"])
+			}
 			if tc.chunk {
 				assert.Contains(t, rr.Body.String(), `"first"`)
 			}

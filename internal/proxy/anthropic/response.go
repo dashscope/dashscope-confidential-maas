@@ -53,6 +53,7 @@ func matchedStopSequence(raw json.RawMessage) *string {
 }
 
 func (h *handler) writeResponse(w http.ResponseWriter, completion *sdk.ChatCompletion, id, requestID, model string, toolChoiceNone bool) {
+	sdk.SetPTUOverflowHeader(w.Header(), completion.PTUOverflow)
 	toolCalls := ensureToolCallIDs(completion.ToolCalls)
 	if toolChoiceNone {
 		toolCalls = nil
@@ -94,13 +95,13 @@ func (h *handler) writeResponse(w http.ResponseWriter, completion *sdk.ChatCompl
 		stopReason = "stop_sequence"
 	}
 
-	// If the model produced reasoning content, emit it as a thinking block
-	// at the beginning of the content array (matching Anthropic's format).
+	// Plaintext thinking uses an empty signature.
 	reasoning := normalizedReasoning(completion)
 	if reasoning != "" {
 		thinkingBlock := map[string]any{
-			"type":     "thinking",
-			"thinking": reasoning,
+			"type":      "thinking",
+			"thinking":  reasoning,
+			"signature": "",
 		}
 		content = append([]any{thinkingBlock}, content...)
 	}
@@ -113,7 +114,7 @@ func (h *handler) writeResponse(w http.ResponseWriter, completion *sdk.ChatCompl
 		Model:        model,
 		StopReason:   &stopReason,
 		StopSequence: stopSequence,
-		Usage:        mapAnthropicUsage(completion.Usage),
+		Usage:        mapAnthropicUsage(completion),
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)

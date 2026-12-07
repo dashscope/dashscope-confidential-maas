@@ -29,6 +29,10 @@ import (
 )
 
 func (h *handler) writeResponse(w http.ResponseWriter, completion *sdk.ChatCompletion, id string, created int64, model string, toolChoiceNone, legacyMode, singleToolOnly bool, topLogprobsLimit *int) {
+	sdk.SetPTUOverflowHeader(w.Header(), completion.PTUOverflow)
+	if completion.RequestID != "" {
+		w.Header()["x-request-id"] = []string{completion.RequestID}
+	}
 	toolCalls := ensureToolCallIDs(completion.ToolCalls)
 	if toolChoiceNone {
 		toolCalls = nil
@@ -70,12 +74,13 @@ func (h *handler) writeResponse(w http.ResponseWriter, completion *sdk.ChatCompl
 	}
 
 	resp := openAIResponse{
-		ID:      id,
-		Object:  "chat.completion",
-		Created: created,
-		Model:   model,
-		Choices: choices,
-		Usage:   *completionUsage(completion),
+		ID:          id,
+		Object:      "chat.completion",
+		ServiceTier: completion.ServiceTier,
+		Created:     created,
+		Model:       model,
+		Choices:     choices,
+		Usage:       *completionUsage(completion),
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
@@ -344,6 +349,19 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 	}
 
 	streamStarted := false
+	var serviceTier string
+
+	// The first chunk (or channel close for an empty stream) synchronizes the SDK metadata.
+	setHeadersBeforeOutput := func(overflow bool) {
+		if streamStarted {
+			return
+		}
+		sdk.SetPTUOverflowHeader(w.Header(), overflow)
+		if completion.RequestID != "" {
+			w.Header()["x-request-id"] = []string{completion.RequestID}
+			id = "chatcmpl-" + completion.RequestID
+		}
+	}
 
 	writeChunk := func(chunk any) {
 		if !streamStarted {
@@ -371,10 +389,11 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 		}
 		markRoleSent(index)
 		writeChunk(openAIChunk{
-			ID:      id,
-			Object:  "chat.completion.chunk",
-			Created: created,
-			Model:   model,
+			ID:          id,
+			Object:      "chat.completion.chunk",
+			ServiceTier: serviceTier,
+			Created:     created,
+			Model:       model,
 			Choices: []openAIChoice{
 				{Index: index, Delta: map[string]any{"role": "assistant", "content": ""}, FinishReason: nil},
 			},
@@ -393,6 +412,24 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 			delta["reasoning_content"] = reasoning
 		}
 		return delta
+	}
+
+	writeToolDelta := func(choiceIndex int, delta map[string]any) {
+		chunk := map[string]any{
+			"id":      id,
+			"object":  "chat.completion.chunk",
+			"created": created,
+			"model":   model,
+			"choices": []map[string]any{{
+				"index":         choiceIndex,
+				"delta":         delta,
+				"finish_reason": nil,
+			}},
+		}
+		if serviceTier != "" {
+			chunk["x_service_tier"] = serviceTier
+		}
+		writeChunk(chunk)
 	}
 
 	// Legacy v1 streaming response shape: model emits one (and only one)
@@ -417,18 +454,7 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 			delta["role"] = "assistant"
 			markRoleSent(choiceIndex)
 		}
-		chunk := map[string]any{
-			"id":      id,
-			"object":  "chat.completion.chunk",
-			"created": created,
-			"model":   model,
-			"choices": []map[string]any{{
-				"index":         choiceIndex,
-				"delta":         delta,
-				"finish_reason": nil,
-			}},
-		}
-		writeChunk(chunk)
+		writeToolDelta(choiceIndex, delta)
 	}
 
 	// Track generated IDs for tool-call deltas by index so that
@@ -488,18 +514,7 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 			delta["role"] = "assistant"
 			markRoleSent(choiceIndex)
 		}
-		chunk := map[string]any{
-			"id":      id,
-			"object":  "chat.completion.chunk",
-			"created": created,
-			"model":   model,
-			"choices": []map[string]any{{
-				"index":         choiceIndex,
-				"delta":         delta,
-				"finish_reason": nil,
-			}},
-		}
-		writeChunk(chunk)
+		writeToolDelta(choiceIndex, delta)
 	}
 
 	sawToolCall := false
@@ -509,10 +524,8 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 		if !ok {
 			break
 		}
-		// The first chunk synchronizes RequestID with the SDK.
-		if !streamStarted && completion.RequestID != "" {
-			id = "chatcmpl-" + completion.RequestID
-		}
+		setHeadersBeforeOutput(chunk.PTUOverflow)
+		serviceTier = chunk.ServiceTier
 		reasoning := chunk.ReasoningContent
 		if reasoning == "" {
 			reasoning = chunk.Reasoning
@@ -521,10 +534,11 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 		if chunk.Content != "" || reasoning != "" || (len(chunk.Logprobs) > 0 && logprobsText != "" && logprobsText != "null") {
 			writeRoleChunk(chunk.Index)
 			writeChunk(openAIChunk{
-				ID:      id,
-				Object:  "chat.completion.chunk",
-				Created: created,
-				Model:   model,
+				ID:          id,
+				Object:      "chat.completion.chunk",
+				ServiceTier: serviceTier,
+				Created:     created,
+				Model:       model,
 				Choices: []openAIChoice{
 					{Index: chunk.Index, Delta: streamDelta("", chunk.Content, reasoning), FinishReason: nil, Logprobs: openAILogprobs(chunk.Logprobs, topLogprobsLimit)},
 				},
@@ -548,10 +562,7 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 			}
 		}
 	}
-	// Channel close synchronizes the final RequestID and Error.
-	if !streamStarted && completion.RequestID != "" {
-		id = "chatcmpl-" + completion.RequestID
-	}
+	setHeadersBeforeOutput(completion.PTUOverflow)
 
 	// Check for streaming error
 	if completion.Error != nil {
@@ -572,6 +583,7 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 
 	// Final chunk: finish_reason. OpenAI-compatible usage is sent as a separate
 	// chunk with choices=[] when stream_options.include_usage is true.
+	serviceTier = completion.ServiceTier
 	writeRoleChunk(0)
 	finishChoices := completion.FinishChoices
 	if len(finishChoices) == 0 {
@@ -607,22 +619,24 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 	}
 	for _, choice := range choices {
 		writeChunk(openAIChunk{
-			ID:      id,
-			Object:  "chat.completion.chunk",
-			Created: created,
-			Model:   model,
-			Choices: []openAIChoice{choice},
+			ID:          id,
+			Object:      "chat.completion.chunk",
+			ServiceTier: serviceTier,
+			Created:     created,
+			Model:       model,
+			Choices:     []openAIChoice{choice},
 		})
 	}
 
 	if includeUsage {
 		usageChunk := openAIChunk{
-			ID:      id,
-			Object:  "chat.completion.chunk",
-			Created: created,
-			Model:   model,
-			Choices: []openAIChoice{},
-			Usage:   completionUsage(completion),
+			ID:          id,
+			Object:      "chat.completion.chunk",
+			ServiceTier: serviceTier,
+			Created:     created,
+			Model:       model,
+			Choices:     []openAIChoice{},
+			Usage:       completionUsage(completion),
 		}
 		writeChunk(usageChunk)
 	}

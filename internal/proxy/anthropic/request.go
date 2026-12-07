@@ -57,10 +57,38 @@ func ensureToolCallIDs(calls []sdk.ToolCall) []sdk.ToolCall {
 	return out
 }
 
-func applyMessageParameters(req *anthropicRequest, sdkReq *sdk.ChatCompletionRequest) error {
+func convertMessagesRequest(req *anthropicRequest, sdkReq *sdk.ChatCompletionRequest) error {
+	// Report tools errors at the first reference, or after messages and top_k as usual.
+	tools, toolsErr := translateAnthropicTools(req.Tools)
+	var byName map[string]*sdk.FunctionSchema
+	lookupTool := func(name string) (*sdk.FunctionSchema, error) {
+		if toolsErr != nil {
+			return nil, toolsErr
+		}
+		if byName == nil {
+			byName = make(map[string]*sdk.FunctionSchema, len(tools))
+			for i := range tools {
+				definition := &tools[i].Function
+				byName[definition.Name] = definition
+			}
+		}
+		return byName[name], nil
+	}
+	messages, err := buildSDKMessages(req.System, req.Messages, lookupTool)
+	if err != nil {
+		return err
+	}
 	if req.TopK != nil && *req.TopK < 0 {
 		return fmt.Errorf("Parameter top_k must be a non-negative integer, got %d", *req.TopK)
 	}
+	if toolsErr != nil {
+		return toolsErr
+	}
+
+	sdkReq.Messages = messages
+	sdkReq.Tools = tools
+	sdkReq.Stream = req.Stream
+	sdkReq.MaxTokens = sdk.Int(req.MaxTokens)
 	sdkReq.Temperature = req.Temperature
 	sdkReq.TopP = req.TopP
 	sdkReq.TopK = req.TopK
@@ -68,13 +96,6 @@ func applyMessageParameters(req *anthropicRequest, sdkReq *sdk.ChatCompletionReq
 		sdkReq.Stop = req.StopSequences
 	}
 
-	if hasJSONValue(req.Tools) {
-		tools, err := translateAnthropicTools(req.Tools)
-		if err != nil {
-			return err
-		}
-		sdkReq.Tools = tools
-	}
 	if hasJSONValue(req.ToolChoice) {
 		choice, err := translateAnthropicToolChoice(req.ToolChoice)
 		if err != nil {
@@ -89,38 +110,19 @@ func applyMessageParameters(req *anthropicRequest, sdkReq *sdk.ChatCompletionReq
 		}
 	}
 
-	effort := ""
-	if req.ReasoningEffort != nil && *req.ReasoningEffort != "" {
-		normalized, err := normalizeAnthropicEffort(*req.ReasoningEffort, true)
-		if err != nil {
-			return fmt.Errorf("invalid reasoning_%w", err)
-		}
-		effort = normalized
-	}
-
 	if hasJSONValue(req.OutputConfig) {
 		cfg, err := parseOutputConfig(req.OutputConfig)
 		if err != nil {
 			return err
 		}
-		outputEffort, err := normalizeAnthropicEffort(cfg.Effort, false)
-		if err != nil {
-			return fmt.Errorf("invalid output_config.%w", err)
-		}
-		if outputEffort != "" {
-			if effort != "" && effort != outputEffort {
-				return fmt.Errorf("reasoning_effort conflicts with output_config.effort")
-			}
-			effort = outputEffort
-		}
-		rf, err := convertOutputConfigToResponseFormat(req.OutputConfig)
+		rf, err := convertOutputConfigToResponseFormat(cfg)
 		if err != nil {
 			return err
 		}
 		sdkReq.ResponseFormat = rf
-	}
-	if effort != "" {
-		sdkReq.ReasoningEffort = &effort
+		if cfg.Effort != "" {
+			sdkReq.ReasoningEffort = &cfg.Effort
+		}
 	}
 
 	if req.Thinking == nil {
@@ -182,7 +184,11 @@ func applyMessageParameters(req *anthropicRequest, sdkReq *sdk.ChatCompletionReq
 //	Anthropic: {name, description, input_schema}
 //	OpenAI:    {type:"function", function:{name, description, parameters}}
 func translateAnthropicTools(raw json.RawMessage) ([]sdk.Tool, error) {
+	if !hasJSONValue(raw) {
+		return nil, nil
+	}
 	var in []struct {
+		Type        json.RawMessage        `json:"type"`
 		Name        string                 `json:"name"`
 		Description string                 `json:"description"`
 		InputSchema map[string]interface{} `json:"input_schema"`
@@ -190,9 +196,14 @@ func translateAnthropicTools(raw json.RawMessage) ([]sdk.Tool, error) {
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, fmt.Errorf("tools must be an array of {name, description, input_schema} objects: %w", err)
 	}
-	out := make([]sdk.Tool, len(in))
+	out := make([]sdk.Tool, 0, len(in))
 	for i, t := range in {
 		if t.Name == "" {
+			// A remote MCP toolset has no local Chat function to declare.
+			var kind string
+			if json.Unmarshal(t.Type, &kind) == nil && kind == "mcp_toolset" {
+				continue
+			}
 			return nil, fmt.Errorf("tools[%d] missing name", i)
 		}
 		// Preserve an explicit empty Anthropic input_schema by normalizing it to
@@ -203,14 +214,14 @@ func translateAnthropicTools(raw json.RawMessage) ([]sdk.Tool, error) {
 				"properties": map[string]interface{}{},
 			}
 		}
-		out[i] = sdk.Tool{
+		out = append(out, sdk.Tool{
 			Type: "function",
 			Function: sdk.FunctionSchema{
 				Name:        t.Name,
 				Description: t.Description,
 				Parameters:  t.InputSchema,
 			},
-		}
+		})
 	}
 	return out, nil
 }
@@ -301,7 +312,7 @@ func hasJSONValue(raw json.RawMessage) bool {
 type parsedContentBlock struct {
 	BlockType string
 
-	Text     string // for text blocks
+	Text     string // Text from a text, document, or thinking block.
 	ImageURL string // complete Data URL, encrypted by the SDK
 
 	// tool_use (assistant emitting a function call as input context)
@@ -322,7 +333,7 @@ func extractText(raw json.RawMessage, where string) (string, error) {
 	if err := json.Unmarshal(raw, &asString); err == nil {
 		return asString, nil
 	}
-	blocks, err := parseContentBlocks(raw, where)
+	blocks, err := parseContentBlocks(raw, where, "system", nil)
 	if err != nil {
 		return "", err
 	}
@@ -336,11 +347,8 @@ func extractText(raw json.RawMessage, where string) (string, error) {
 	return sb.String(), nil
 }
 
-// parseContentBlocks accepts an Anthropic content field that is either a
-// JSON string or a JSON array of content blocks. String form is normalized
-// into a single text block. Images, tool_use and tool_result are returned
-// typed; role validation happens at the caller.
-func parseContentBlocks(raw json.RawMessage, where string) ([]parsedContentBlock, error) {
+// parseContentBlocks normalizes a string or block array into content blocks.
+func parseContentBlocks(raw json.RawMessage, where, role string, lookupTool func(string) (*sdk.FunctionSchema, error)) ([]parsedContentBlock, error) {
 	var asString string
 	if err := json.Unmarshal(raw, &asString); err == nil {
 		return []parsedContentBlock{{BlockType: "text", Text: asString}}, nil
@@ -348,9 +356,6 @@ func parseContentBlocks(raw json.RawMessage, where string) ([]parsedContentBlock
 
 	var rawBlocks []map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &rawBlocks); err != nil {
-		// The JSON is an array but its elements are not objects (e.g.
-		// ["text"] instead of [{"type":"text","text":"..."}).  Return a
-		// message matching the test expectation for invalid content lists.
 		if len(raw) > 0 && raw[0] == '[' {
 			return nil, fmt.Errorf("if content is list. item must be dict (%s)", where)
 		}
@@ -370,6 +375,12 @@ func parseContentBlocks(raw json.RawMessage, where string) ([]parsedContentBlock
 				return nil, fmt.Errorf("%s[%d] missing text field", where, j)
 			}
 			out = append(out, parsedContentBlock{BlockType: "text", Text: text})
+		case "thinking":
+			// Ignore unusable thinking blocks so the rest of the message still reaches the model.
+			var thinking string
+			if role == "assistant" && json.Unmarshal(b["thinking"], &thinking) == nil && thinking != "" {
+				out = append(out, parsedContentBlock{BlockType: "thinking", Text: thinking})
+			}
 		case "image":
 			dataURL, err := parseImageSource(b["source"], fmt.Sprintf("%s[%d].source", where, j))
 			if err != nil {
@@ -394,34 +405,27 @@ func parseContentBlocks(raw json.RawMessage, where string) ([]parsedContentBlock
 			}
 			out = append(out, pb)
 		case "tool_result":
+			if role != "user" {
+				return nil, fmt.Errorf("%s[%d] tool_result is only valid in user messages", where, j)
+			}
 			pb := parsedContentBlock{BlockType: "tool_result"}
 			if err := json.Unmarshal(b["tool_use_id"], &pb.ToolUseID); err != nil {
 				return nil, fmt.Errorf("%s[%d] tool_result missing tool_use_id", where, j)
 			}
-			parts, err := extractToolResultContent(b["content"], fmt.Sprintf("%s[%d].content", where, j))
+			parts, err := extractToolResultContent(b["content"], fmt.Sprintf("%s[%d].content", where, j), lookupTool)
 			if err != nil {
 				return nil, err
 			}
 			pb.ResultParts = parts
 			out = append(out, pb)
 		case "document":
-			// Anthropic "document" content blocks are the carrier for the
-			// citations feature. The CMaaS backend (sglang/DashScope) cannot
-			// produce real citations, so the per-block `citations` config is
-			// accepted as a no-op and the response text block stays
-			// citation-free (which the Anthropic SDK parses leniently). We do,
-			// however, surface the document text so the model can reason over
-			// it instead of 400-ing the whole request.
 			text, err := extractDocumentText(b, fmt.Sprintf("%s[%d]", where, j))
 			if err != nil {
 				return nil, err
 			}
 			out = append(out, parsedContentBlock{BlockType: "document", Text: text})
-		case "thinking":
-			// Multi-turn clients (e.g. Claude Code with interleaved-thinking)
-			// echo back prior thinking blocks in the conversation history.
-			// The upstream chat template does not need them, so skip.
-			continue
+		case "tool_reference":
+			return nil, fmt.Errorf("%s[%d] type %q is not supported here; place it inside tool_result.content", where, j, btype)
 		default:
 			return nil, fmt.Errorf("%s[%d] type %q is not supported", where, j, btype)
 		}
@@ -456,8 +460,8 @@ func parseImageSource(raw json.RawMessage, where string) (string, error) {
 	return dataURL, nil
 }
 
-// extractToolResultContent preserves text and inline images from a tool result.
-func extractToolResultContent(raw json.RawMessage, where string) ([]sdk.ContentPart, error) {
+// extractToolResultContent preserves tool output order when converting content blocks to Chat parts.
+func extractToolResultContent(raw json.RawMessage, where string, lookupTool func(string) (*sdk.FunctionSchema, error)) ([]sdk.ContentPart, error) {
 	if !hasJSONValue(raw) {
 		return nil, nil
 	}
@@ -488,6 +492,49 @@ func extractToolResultContent(raw json.RawMessage, where string) ([]sdk.ContentP
 				return nil, err
 			}
 			parts = append(parts, sdk.ContentPart{Type: "image_url", ImageURL: &sdk.ImageURL{URL: dataURL}})
+		case "document":
+			var source struct {
+				Type      string  `json:"type"`
+				MediaType string  `json:"media_type"`
+				Data      *string `json:"data"`
+			}
+			if err := json.Unmarshal(b["source"], &source); err != nil || source.Type != "text" || source.MediaType != "text/plain" || source.Data == nil {
+				return nil, fmt.Errorf("%s[%d].source must be a text/plain document with type text and string data", where, j)
+			}
+			parts = append(parts, sdk.ContentPart{Type: "text", Text: documentTextWithTitle(b, *source.Data)})
+		case "search_result":
+			// Keep the retrieved data in the Chat tool reply, without citation or cache settings.
+			result := make(map[string]json.RawMessage, 3)
+			for _, field := range []string{"source", "title", "content"} {
+				if value, ok := b[field]; ok {
+					result[field] = value
+				}
+			}
+			data, err := json.Marshal(result)
+			if err != nil {
+				return nil, err
+			}
+			parts = append(parts, sdk.ContentPart{Type: "text", Text: "\n" + string(data) + "\n"})
+		case "tool_reference":
+			if lookupTool == nil {
+				return nil, fmt.Errorf("%s[%d] type %q is not supported here", where, j, btype)
+			}
+			var name string
+			if err := json.Unmarshal(b["tool_name"], &name); err != nil || strings.TrimSpace(name) == "" {
+				return nil, fmt.Errorf("%s[%d].tool_name must be a non-empty string", where, j)
+			}
+			definition, err := lookupTool(name)
+			if err != nil {
+				return nil, err
+			}
+			if definition == nil {
+				return nil, fmt.Errorf("%s[%d].tool_name %q has no matching definition in tools", where, j, name)
+			}
+			data, err := json.Marshal(definition)
+			if err != nil {
+				return nil, err
+			}
+			parts = append(parts, sdk.ContentPart{Type: "text", Text: "\n" + string(data) + "\n"})
 		default:
 			return nil, fmt.Errorf("%s[%d] type %q is not supported in tool_result.content", where, j, btype)
 		}
@@ -509,21 +556,7 @@ func setMessageContent(message *sdk.Message, parts []sdk.ContentPart) {
 	message.Content = text.String()
 }
 
-// extractDocumentText reads an Anthropic "document" content block and returns
-// the textual content the backend can reason over. The document block is the
-// primary carrier for the Anthropic citations feature; since the CMaaS backend
-// cannot produce real citations, the block's optional `citations` config and
-// `context`/`title` metadata are accepted but the response stays
-// citation-free.
-//
-// Supported source types:
-//   - {"type":"text","media_type":"text/plain","data":"..."} (plain text)
-//   - {"type":"content","content":"..." | [{"type":"text","text":"..."}]}
-//     (content-block source, flattened to text)
-//
-// PDF sources (base64 / url) are rejected: the proxy has no PDF text
-// extraction capability and silently forwarding them would lose all document
-// content. An optional title is prefixed as a heading when present.
+// extractDocumentText flattens text and text-block sources in ordinary messages.
 func extractDocumentText(block map[string]json.RawMessage, where string) (string, error) {
 	source, ok := block["source"]
 	if !ok || len(source) == 0 || string(source) == "null" {
@@ -552,16 +585,28 @@ func extractDocumentText(block map[string]json.RawMessage, where string) (string
 			return "", fmt.Errorf("%s document.source.text missing data field", where)
 		}
 	case "content":
-		parts, err := extractToolResultContent(src["content"], fmt.Sprintf("%s.document.source.content", where))
-		if err != nil {
-			return "", err
+		raw := src["content"]
+		if !hasJSONValue(raw) || json.Unmarshal(raw, &text) == nil {
+			break
+		}
+		var blocks []map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &blocks); err != nil {
+			return "", fmt.Errorf("%s.document.source.content must be a string or an array of text blocks", where)
 		}
 		var contentText strings.Builder
-		for _, part := range parts {
-			if part.Type != "text" {
-				return "", fmt.Errorf("%s.document.source.content supports only text blocks", where)
+		for j, block := range blocks {
+			var kind string
+			if err := json.Unmarshal(block["type"], &kind); err != nil {
+				return "", fmt.Errorf("%s.document.source.content[%d] missing block type", where, j)
 			}
-			contentText.WriteString(part.Text)
+			if kind != "text" {
+				return "", fmt.Errorf("%s.document.source.content[%d] type %q is not supported; document.source.content supports only text blocks", where, j, kind)
+			}
+			var part string
+			if err := json.Unmarshal(block["text"], &part); err != nil {
+				return "", fmt.Errorf("%s.document.source.content[%d] missing text field", where, j)
+			}
+			contentText.WriteString(part)
 		}
 		text = contentText.String()
 	case "base64", "url":
@@ -570,14 +615,15 @@ func extractDocumentText(block map[string]json.RawMessage, where string) (string
 		return "", fmt.Errorf("%s document.source type %q is not supported", where, srcType)
 	}
 
-	// Prefix an optional title as a light heading so the model has context.
-	if titleRaw, ok := block["title"]; ok && len(titleRaw) > 0 && string(titleRaw) != "null" {
-		var title string
-		if err := json.Unmarshal(titleRaw, &title); err == nil && title != "" {
-			text = "Document: " + title + "\n\n" + text
-		}
+	return documentTextWithTitle(block, text), nil
+}
+
+func documentTextWithTitle(block map[string]json.RawMessage, text string) string {
+	var title string
+	if json.Unmarshal(block["title"], &title) == nil && title != "" {
+		return "Document: " + title + "\n\n" + text
 	}
-	return text, nil
+	return text
 }
 
 // buildSDKMessages converts the Anthropic system field plus messages array
@@ -588,7 +634,7 @@ func extractDocumentText(block map[string]json.RawMessage, where string) (string
 // CMaaS protocol require a dedicated `role: "tool"` message per tool
 // invocation. Order is preserved by flushing any pending text and images immediately
 // before each tool_result expansion.
-func buildSDKMessages(system json.RawMessage, in []anthropicMessage) ([]sdk.Message, error) {
+func buildSDKMessages(system json.RawMessage, in []anthropicMessage, lookupTool func(string) (*sdk.FunctionSchema, error)) ([]sdk.Message, error) {
 	out := make([]sdk.Message, 0, len(in)+1)
 
 	// Collect all system text (top-level system field + any system-role
@@ -607,7 +653,7 @@ func buildSDKMessages(system json.RawMessage, in []anthropicMessage) ([]sdk.Mess
 		if m.Role != "system" {
 			continue
 		}
-		blocks, err := parseContentBlocks(m.Content, fmt.Sprintf("messages[%d].content", i))
+		blocks, err := parseContentBlocks(m.Content, fmt.Sprintf("messages[%d].content", i), m.Role, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -630,24 +676,26 @@ func buildSDKMessages(system json.RawMessage, in []anthropicMessage) ([]sdk.Mess
 		if m.Role != "user" && m.Role != "assistant" {
 			return nil, fmt.Errorf("messages[%d].role must be one of ['user', 'assistant', 'system'], got %q", i, m.Role)
 		}
-		blocks, err := parseContentBlocks(m.Content, fmt.Sprintf("messages[%d].content", i))
+		blocks, err := parseContentBlocks(m.Content, fmt.Sprintf("messages[%d].content", i), m.Role, lookupTool)
 		if err != nil {
 			return nil, err
 		}
 
 		var pendingParts []sdk.ContentPart
 		var pendingToolCalls []sdk.ToolCall
+		var reasoning strings.Builder
 		pendingSeen := false
 
 		flushPending := func() {
 			if !pendingSeen {
 				return
 			}
-			message := sdk.Message{Role: m.Role, ToolCalls: pendingToolCalls}
+			message := sdk.Message{Role: m.Role, ReasoningContent: reasoning.String(), ToolCalls: pendingToolCalls}
 			setMessageContent(&message, pendingParts)
 			out = append(out, message)
 			pendingParts = nil
 			pendingToolCalls = nil
+			reasoning.Reset()
 			pendingSeen = false
 		}
 
@@ -658,6 +706,9 @@ func buildSDKMessages(system json.RawMessage, in []anthropicMessage) ([]sdk.Mess
 				// extractDocumentText); it feeds the conversation like a text
 				// block. The citations config on it is a no-op at this layer.
 				pendingParts = append(pendingParts, sdk.ContentPart{Type: "text", Text: b.Text})
+				pendingSeen = true
+			case "thinking":
+				reasoning.WriteString(b.Text)
 				pendingSeen = true
 			case "image":
 				pendingParts = append(pendingParts, sdk.ContentPart{Type: "image_url", ImageURL: &sdk.ImageURL{URL: b.ImageURL}})
@@ -676,9 +727,6 @@ func buildSDKMessages(system json.RawMessage, in []anthropicMessage) ([]sdk.Mess
 				})
 				pendingSeen = true
 			case "tool_result":
-				if m.Role != "user" {
-					return nil, fmt.Errorf("messages[%d].content[%d] tool_result is only valid in user messages", i, j)
-				}
 				flushPending()
 				message := sdk.Message{Role: "tool", ToolCallID: b.ToolUseID}
 				setMessageContent(&message, b.ResultParts)

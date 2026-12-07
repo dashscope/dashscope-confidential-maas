@@ -95,6 +95,8 @@ func jsonUnmarshalMessage(err error) string {
 		switch typeErr.Field {
 		case "top_k":
 			return fmt.Sprintf("Input should be a valid integer for field %q", typeErr.Field)
+		case "max_tokens":
+			return "max_tokens must be an integer"
 		case "thinking.budget_tokens":
 			return "thinking.budget_tokens must be an integer"
 		case "stream":
@@ -212,21 +214,11 @@ func (h *handler) messages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	msgs, err := buildSDKMessages(req.System, req.Messages)
-	if err != nil {
-		writeAnthropicError(w, http.StatusBadRequest, "", err.Error(), "")
-		return
-	}
-
 	requestID := uuid.New().String()
 	localRequestID := requestID
 	respID := "msg_" + requestID
-	sdkReq := &sdk.ChatCompletionRequest{
-		Messages:  msgs,
-		Stream:    req.Stream,
-		MaxTokens: sdk.Int(req.MaxTokens),
-	}
-	if err := applyMessageParameters(&req, sdkReq); err != nil {
+	sdkReq := &sdk.ChatCompletionRequest{}
+	if err := convertMessagesRequest(&req, sdkReq); err != nil {
 		writeAnthropicError(w, http.StatusBadRequest, "", err.Error(), requestID)
 		return
 	}
@@ -252,11 +244,15 @@ func (h *handler) messages(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	completion, err := h.manager.Chat(ctx, backendModel, headers, sdkReq)
 	if err != nil {
+		if completion != nil {
+			sdk.SetPTUOverflowHeader(w.Header(), completion.PTUOverflow)
+		}
 		log.Printf("[WARN] request failed local_request_id=%q request_id=%s phase=manager_chat duration_ms=%d error=%v", localRequestID, sdk.RequestIDFromError(err), time.Since(requestStartedAt).Milliseconds(), err)
 		writeSDKError(w, err, requestID)
 		return
 	}
 	if !req.Stream && completion.RequestID != "" {
+		w.Header()["x-request-id"] = []string{completion.RequestID}
 		requestID = completion.RequestID
 		respID = "msg_" + requestID
 	}

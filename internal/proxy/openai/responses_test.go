@@ -59,6 +59,8 @@ type fakeBackend struct {
 	// failInferenceTimes makes the first N inference calls return a 502 error.
 	failInferenceTimes int32
 	inferenceCalls     int32
+
+	serviceTier string
 }
 
 func newFakeBackend(t *testing.T, reply string) *fakeBackend {
@@ -175,11 +177,11 @@ func (b *fakeBackend) handle(w http.ResponseWriter, r *http.Request) {
 		require.NoError(b.t, err)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Request-Id", "req-fake")
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"request_id": "req-fake",
-			"output":     json.RawMessage(outRaw),
-			"usage":      b.usageRaw,
-		})
+		frame := map[string]any{"request_id": "req-fake", "output": json.RawMessage(outRaw), "usage": b.usageRaw}
+		if b.serviceTier != "" {
+			frame["x_service_tier"] = b.serviceTier
+		}
+		require.NoError(b.t, json.NewEncoder(w).Encode(frame))
 	default:
 		require.FailNowf(b.t, "unexpected action", "%q", action)
 	}
@@ -234,10 +236,11 @@ func (b *fakeBackend) writeStreamInference(w http.ResponseWriter, key []byte) {
 	})
 	require.NoError(b.t, err)
 
-	deltaFrame, err := json.Marshal(map[string]interface{}{
-		"request_id": "req-fake",
-		"output":     json.RawMessage(deltaRaw),
-	})
+	delta := map[string]any{"request_id": "req-fake", "output": json.RawMessage(deltaRaw)}
+	if b.serviceTier != "" {
+		delta["x_service_tier"] = b.serviceTier
+	}
+	deltaFrame, err := json.Marshal(delta)
 	require.NoError(b.t, err)
 	finishFrame, err := json.Marshal(map[string]interface{}{
 		"request_id": "req-fake",
@@ -1251,22 +1254,98 @@ func TestResponsesEndpointRequiresInputImageURL(t *testing.T) {
 	}
 }
 
-// TestResponsesEndpointInputTextMissingText rejects an input_text content part
-// whose text field is absent (e.g. a misspelled "text11" key).
+// TestResponsesEndpointInputTextMissingText checks every raw text block before conversion,
+// including invalid blocks alongside valid text or an explicit empty string.
 func TestResponsesEndpointInputTextMissingText(t *testing.T) {
-	h, cleanup := newSessionManagerHandler(t, newFakeBackend(t, "ok"))
-	defer cleanup()
+	tests := []struct {
+		name  string
+		input string
+		field string
+	}{
+		{"missing", `[{"role":"user","content":[{"type":"input_text"}]}]`, "input[0].content[0].text"},
+		{"null", `[{"role":"user","content":[{"type":"input_text","text":null}]}]`, "input[0].content[0].text"},
+		{"misspelled", `[{"role":"user","content":[{"type":"input_text","text11":"hello"}]}]`, "input[0].content[0].text"},
+		{"missing before valid", `[{"role":"user","content":[{"type":"input_text"},{"type":"input_text","text":"hello"}]}]`, "input[0].content[0].text"},
+		{"null before valid", `[{"role":"user","content":[{"type":"input_text","text":null},{"type":"input_text","text":"hello"}]}]`, "input[0].content[0].text"},
+		{"missing after valid", `[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"},{"type":"input_text"}]}]`, "input[0].content[1].text"},
+		{"null after empty", `[{"role":"user","content":[{"type":"input_text","text":""},{"type":"input_text","text":null}]}]`, "input[0].content[1].text"},
+		{"second message", `[{"role":"user","content":"hello"},{"role":"user","content":[{"type":"input_text"}]}]`, "input[1].content[0].text"},
+	}
+	for _, tt := range tests {
+		for _, stream := range []bool{false, true} {
+			t.Run(tt.name+"/stream="+strconv.FormatBool(stream), func(t *testing.T) {
+				backend := newFakeBackend(t, "ok")
+				h, cleanup := newSessionManagerHandler(t, backend)
+				defer cleanup()
+				body := fmt.Sprintf(`{"model":"test-model","input":%s,"stream":%t}`, tt.input, stream)
+				rr := httptest.NewRecorder()
+				h.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)))
 
-	body := []byte(`{"model":"test-model","input":[{"role":"user","content":[{"type":"input_text","text11":"hello"}]}]}`)
-	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
+				require.Equal(t, http.StatusBadRequest, rr.Code, rr.Body.String())
+				var env openAIErrorResponse
+				require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &env))
+				assert.Equal(t, "invalid_request_error", env.Error.Type)
+				assert.Equal(t, "invalid_parameter_error", env.Error.Code)
+				assert.Equal(t, "Missing required parameter: '"+tt.field+"'", env.Error.Message)
+				assert.Zero(t, atomic.LoadInt32(&backend.inferenceCalls))
+			})
+		}
+	}
+}
 
-	require.Equal(t, http.StatusBadRequest, rr.Code, rr.Body.String())
-	var env openAIErrorResponse
-	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &env))
-	assert.Equal(t, "invalid_parameter_error", env.Error.Code)
-	assert.Equal(t, "Invalid 'input': input is required and must not be empty.", env.Error.Message)
+// TestResponsesEndpointInputTextAllowsEmpty checks that explicit empty text reaches
+// inference and that combining valid text blocks preserves their contents.
+func TestResponsesEndpointInputTextAllowsEmpty(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{"empty", `[{"type":"input_text","text":""}]`, ""},
+		{"two empty blocks", `[{"type":"input_text","text":""},{"type":"input_text","text":""}]`, ""},
+		{"empty then text", `[{"type":"input_text","text":""},{"type":"input_text","text":"hello"}]`, "hello"},
+		{"text then empty", `[{"type":"input_text","text":"hello"},{"type":"input_text","text":""}]`, "hello"},
+		{"two text blocks", `[{"type":"input_text","text":"hello "},{"type":"input_text","text":"world"}]`, "hello world"},
+		{"string content", `"hello"`, "hello"},
+	}
+	for _, tt := range tests {
+		for _, stream := range []bool{false, true} {
+			t.Run(tt.name+"/stream="+strconv.FormatBool(stream), func(t *testing.T) {
+				backend := newFakeBackend(t, "ok")
+				h, cleanup := newSessionManagerHandler(t, backend)
+				defer cleanup()
+				body := fmt.Sprintf(`{"model":"test-model","input":[{"type":"message","role":"user","content":%s}],"stream":%t}`, tt.content, stream)
+				rr := httptest.NewRecorder()
+				h.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)))
+
+				require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+				assert.Equal(t, int32(1), atomic.LoadInt32(&backend.inferenceCalls))
+				messages := backend.lastInput["messages"].([]interface{})
+				require.Len(t, messages, 1)
+				message := messages[0].(map[string]interface{})
+				require.Contains(t, message, "content")
+				if tt.want == "" {
+					assert.Equal(t, "", message["content"])
+				} else {
+					ciphertext, err := base64.StdEncoding.DecodeString(message["content"].(string))
+					require.NoError(t, err)
+					require.Len(t, backend.sessionKeys, 1)
+					for _, key := range backend.sessionKeys {
+						plain, err := utils.DecryptWithAESGCM(ciphertext, key)
+						require.NoError(t, err)
+						assert.Equal(t, tt.want, string(plain))
+					}
+				}
+				if stream {
+					assert.Contains(t, rr.Body.String(), "event: response.completed")
+				} else {
+					var response responseapi.ResponsesResponse
+					require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &response))
+					assert.Equal(t, "completed", response.Status)
+				}
+			})
+		}
+	}
 }
 
 // TestResponsesEndpointFunctionToolNullParameters checks that null parameters
@@ -1292,6 +1371,36 @@ func TestResponsesEndpointRejectsInvalidParamsOnStreamRequests(t *testing.T) {
 		body        string
 		wantMessage string
 	}{
+		{
+			name:        "empty text does not bypass image validation",
+			body:        `{"model":"test-model","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":""},{"type":"input_image"}]}]}`,
+			wantMessage: "Missing required parameter: 'input[0].content[1].image_url'",
+		},
+		{
+			name:        "image error retains priority over missing text",
+			body:        `{"model":"test-model","stream":true,"input":[{"role":"user","content":[{"type":"input_text"},{"type":"input_image"}]}]}`,
+			wantMessage: "Missing required parameter: 'input[0].content[1].image_url'",
+		},
+		{
+			name:        "empty text does not bypass content type validation",
+			body:        `{"model":"test-model","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":""},{"type":"input_file","file_url":"https://example.com/a.pdf"}]}]}`,
+			wantMessage: "Currently not support input_file.",
+		},
+		{
+			name:        "empty text does not bypass later parameter validation",
+			body:        `{"model":"test-model","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":""}]}],"max_output_tokens":15}`,
+			wantMessage: "Invalid 'max_output_tokens': 15. Expected a value >= 16, but got 15 instead.",
+		},
+		{
+			name:        "empty string content remains invalid",
+			body:        `{"model":"test-model","stream":true,"input":[{"role":"user","content":""}]}`,
+			wantMessage: "Invalid 'input': input is required and must not be empty.",
+		},
+		{
+			name:        "whitespace text retains existing behavior",
+			body:        `{"model":"test-model","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"  "}]}]}`,
+			wantMessage: "Invalid 'input': input is required and must not be empty.",
+		},
 		{
 			name:        "assistant invalid content type",
 			body:        `{"model":"test-model","stream":true,"input":[{"type":"message","role":"assistant","content":[{"type":"input_text","text":"春天确实美"},{"type":"output_text11","text":"那你写首诗"}]}]}`,
@@ -2050,6 +2159,11 @@ func TestResponsesStreamGatewayID(t *testing.T) {
 			require.NoError(t, err)
 			frames := strings.Split(rr.Body.String(), "\n\n")
 			require.Contains(t, frames[0], `"id":"resp_`+tc.want+`"`)
+			if tc.requestID == "" {
+				assert.NotContains(t, rr.Result().Header, "x-request-id")
+			} else {
+				assert.Equal(t, []string{tc.want}, rr.Result().Header["x-request-id"])
+			}
 			if tc.chunk {
 				assert.Contains(t, rr.Body.String(), `"first"`)
 			}

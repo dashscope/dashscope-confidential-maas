@@ -422,11 +422,22 @@ func completionFromInferenceResponse(output InferenceOutput, usage TokenUsage, s
 	return completion, nil
 }
 
+// An overflow decision applies to the whole inference attempt, including later frames.
+func (c *ChatCompletion) applyPTUMetadata(tier string, overflow bool) {
+	if overflow {
+		c.PTUOverflow = true
+		c.ServiceTier = ""
+	} else if !c.PTUOverflow && tier != "" {
+		c.ServiceTier = tier
+	}
+}
+
 func handleStreamMessage(ctx context.Context, resp *DashScopeMessage, sessionKey []byte, completion *ChatCompletion, chunks chan<- ChatCompletionChunk) (bool, bool, error) {
 	if isErrorResponse(resp) {
 		return false, false, responseError(resp, sessionKey)
 	}
 
+	completion.applyPTUMetadata(resp.Payload.ServiceTier, resp.Header.Attributes[dashScopeInnerPTUOverflowHeader] == "true")
 	var output InferenceOutput
 	if err := json.Unmarshal(resp.Payload.Output, &output); err != nil || len(output.Choices) == 0 {
 		return false, false, nil
@@ -449,6 +460,8 @@ func handleStreamMessage(ctx context.Context, resp *DashScopeMessage, sessionKey
 			continue
 		}
 
+		chunk.ServiceTier = completion.ServiceTier
+		chunk.PTUOverflow = completion.PTUOverflow
 		select {
 		case chunks <- chunk:
 			delivered = true

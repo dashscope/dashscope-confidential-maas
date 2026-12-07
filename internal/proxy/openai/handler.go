@@ -244,6 +244,9 @@ func (h *handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	completion, err := h.manager.Chat(ctx, backendModel, r.Header, sdkReq)
 	if err != nil {
+		if completion != nil {
+			sdk.SetPTUOverflowHeader(w.Header(), completion.PTUOverflow)
+		}
 		log.Printf("[WARN] request failed local_request_id=%q request_id=%s phase=manager_chat duration_ms=%d error=%v", requestID, sdk.RequestIDFromError(err), time.Since(requestStartedAt).Milliseconds(), err)
 		writeSDKError(w, err, requestID)
 		return

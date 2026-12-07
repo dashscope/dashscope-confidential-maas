@@ -351,7 +351,11 @@ func validateResponsesRequestSemantics(req *responseapi.ResponsesRequest, rawBod
 	if fieldErr := validateResponsesInputContent(req); fieldErr != nil {
 		return fieldErr
 	}
-	if responsesInputIsEmpty(req) {
+	hasEmptyText, fieldErr := validateResponsesInputText(req.Input.Raw)
+	if fieldErr != nil {
+		return fieldErr
+	}
+	if !hasEmptyText && responsesInputIsEmpty(req) {
 		if len(bytes.TrimSpace(req.Input.Raw)) == 0 {
 			// Report the expected field for a Chat request sent to this endpoint.
 			if bodyHasMessagesField(rawBody) {
@@ -617,6 +621,50 @@ func validateResponsesInputContent(req *responseapi.ResponsesRequest) *requestFi
 		}
 	}
 	return nil
+}
+
+// validateResponsesInputText distinguishes missing/null text from an explicit empty
+// string before conversion merges text blocks. The result records a valid empty block.
+func validateResponsesInputText(rawInput json.RawMessage) (bool, *requestFieldError) {
+	rawInput = bytes.TrimSpace(rawInput)
+	if len(rawInput) == 0 || rawInput[0] != '[' {
+		return false, nil
+	}
+	var items []struct {
+		Type    string          `json:"type"`
+		Content json.RawMessage `json:"content"`
+	}
+	if err := json.Unmarshal(rawInput, &items); err != nil {
+		return false, &requestFieldError{Field: "input", Message: jsonUnmarshalMessage(err)}
+	}
+	hasEmptyText := false
+	for i, item := range items {
+		if item.Type != "" && item.Type != "message" {
+			continue
+		}
+		content := bytes.TrimSpace(item.Content)
+		if len(content) == 0 || content[0] != '[' {
+			continue
+		}
+		var parts []struct {
+			Type string  `json:"type"`
+			Text *string `json:"text"`
+		}
+		if err := json.Unmarshal(content, &parts); err != nil {
+			return false, &requestFieldError{Field: fmt.Sprintf("input[%d].content", i), Message: jsonUnmarshalMessage(err)}
+		}
+		for j, part := range parts {
+			if part.Type != "input_text" {
+				continue
+			}
+			if part.Text == nil {
+				field := fmt.Sprintf("input[%d].content[%d].text", i, j)
+				return false, &requestFieldError{Field: field, Message: fmt.Sprintf("Missing required parameter: '%s'", field)}
+			}
+			hasEmptyText = hasEmptyText || *part.Text == ""
+		}
+	}
+	return hasEmptyText, nil
 }
 
 // bodyHasMessagesField checks for a top-level Chat messages field.

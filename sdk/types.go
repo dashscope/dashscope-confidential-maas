@@ -50,14 +50,15 @@ type DashScopeHeader struct {
 
 // DashScopePayload contains the actual request/response data
 type DashScopePayload struct {
-	TaskGroup  string                 `json:"task_group,omitempty"`
-	Task       string                 `json:"task,omitempty"`
-	Function   string                 `json:"function,omitempty"`
-	Model      string                 `json:"model,omitempty"`
-	Input      map[string]interface{} `json:"input,omitempty"`
-	Parameters map[string]interface{} `json:"parameters,omitempty"`
-	Output     json.RawMessage        `json:"output,omitempty"`
-	Usage      json.RawMessage        `json:"usage,omitempty"`
+	TaskGroup   string                 `json:"task_group,omitempty"`
+	Task        string                 `json:"task,omitempty"`
+	Function    string                 `json:"function,omitempty"`
+	Model       string                 `json:"model,omitempty"`
+	Input       map[string]interface{} `json:"input,omitempty"`
+	Parameters  map[string]interface{} `json:"parameters,omitempty"`
+	Output      json.RawMessage        `json:"output,omitempty"`
+	Usage       json.RawMessage        `json:"usage,omitempty"`
+	ServiceTier string                 `json:"x_service_tier,omitempty"`
 }
 
 // Message represents a chat message
@@ -331,6 +332,8 @@ type ChatCompletionChunk struct {
 	Reasoning        string          `json:"reasoning,omitempty"`
 	Logprobs         json.RawMessage `json:"logprobs,omitempty"`
 	ToolCalls        []ToolCallDelta `json:"tool_calls,omitempty"`
+	ServiceTier      string          `json:"x_service_tier,omitempty"`
+	PTUOverflow      bool            `json:"-"` // HTTP response metadata, separate from the chunk body.
 }
 
 // ChatCompletionChoice represents one non-streaming completion choice.
@@ -375,6 +378,9 @@ type ChatCompletion struct {
 
 	streamDone     <-chan struct{}
 	reportMessages []Message
+
+	ServiceTier string // Actual gateway service tier; read after Chunks closes for streams.
+	PTUOverflow bool   // For streams, use chunk.PTUOverflow until Chunks closes.
 }
 
 // APIError carries the (statusCode, message) tuple surfaced by the CMaaS

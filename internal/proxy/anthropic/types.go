@@ -22,20 +22,19 @@ import (
 // ---- Anthropic Messages API request / response types ----
 
 type anthropicRequest struct {
-	Model           string             `json:"model"`
-	Messages        []anthropicMessage `json:"messages"`
-	MaxTokens       int                `json:"max_tokens"`
-	System          json.RawMessage    `json:"system,omitempty"`
-	Temperature     *float64           `json:"temperature,omitempty"`
-	TopP            *float64           `json:"top_p,omitempty"`
-	TopK            *int               `json:"top_k,omitempty"`
-	StopSequences   []string           `json:"stop_sequences,omitempty"`
-	Stream          bool               `json:"stream,omitempty"`
-	Thinking        *anthropicThinking `json:"thinking,omitempty"`
-	ReasoningEffort *string            `json:"reasoning_effort,omitempty"`
-	Tools           json.RawMessage    `json:"tools,omitempty"`
-	ToolChoice      json.RawMessage    `json:"tool_choice,omitempty"`
-	OutputConfig    json.RawMessage    `json:"output_config,omitempty"`
+	Model         string             `json:"model"`
+	Messages      []anthropicMessage `json:"messages"`
+	MaxTokens     int                `json:"max_tokens"`
+	System        json.RawMessage    `json:"system,omitempty"`
+	Temperature   *float64           `json:"temperature,omitempty"`
+	TopP          *float64           `json:"top_p,omitempty"`
+	TopK          *int               `json:"top_k,omitempty"`
+	StopSequences []string           `json:"stop_sequences,omitempty"`
+	Stream        bool               `json:"stream,omitempty"`
+	Thinking      *anthropicThinking `json:"thinking,omitempty"`
+	Tools         json.RawMessage    `json:"tools,omitempty"`
+	ToolChoice    json.RawMessage    `json:"tool_choice,omitempty"`
+	OutputConfig  json.RawMessage    `json:"output_config,omitempty"`
 }
 
 type anthropicThinking struct {
@@ -64,10 +63,13 @@ type anthropicToolUseBlock struct {
 }
 
 type anthropicUsage struct {
-	InputTokens              int `json:"input_tokens"`
-	OutputTokens             int `json:"output_tokens"`
-	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+	InputTokens              int            `json:"input_tokens"`
+	OutputTokens             int            `json:"output_tokens"`
+	CacheReadInputTokens     int            `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int            `json:"cache_creation_input_tokens"`
+	PromptTokensDetails      map[string]any `json:"prompt_tokens_details,omitempty"`
+	OutputTokensDetails      map[string]any `json:"output_tokens_details,omitempty"`
+	ServiceTier              string         `json:"x_service_tier,omitempty"`
 }
 
 // anthropicCacheReadInputTokens maps the OpenAI-compatible prompt cache
@@ -103,11 +105,20 @@ func anthropicCacheReadInputTokens(details map[string]interface{}) int {
 	return int(tokens)
 }
 
+// Only the reserved token count is part of the Messages detail objects.
+func provisionedTokenDetails(details map[string]any) map[string]any {
+	if tokens := details["provisioned_tokens"]; tokens != nil {
+		return map[string]any{"provisioned_tokens": tokens}
+	}
+	return nil
+}
+
 // mapAnthropicUsage converts the backend's OpenAI-compatible usage semantics
 // to DashScope's Anthropic-compatible semantics. OpenAI prompt_tokens includes
 // cached_tokens, while Anthropic reports cache reads separately from
 // input_tokens. Explicit cache creation is not supported by this proxy.
-func mapAnthropicUsage(usage sdk.TokenUsage) anthropicUsage {
+func mapAnthropicUsage(completion *sdk.ChatCompletion) anthropicUsage {
+	usage := completion.Usage
 	cacheReadTokens := anthropicCacheReadInputTokens(usage.PromptTokensDetails)
 	inputTokens := usage.PromptTokens - cacheReadTokens
 	if inputTokens < 0 {
@@ -117,20 +128,17 @@ func mapAnthropicUsage(usage sdk.TokenUsage) anthropicUsage {
 		InputTokens:          inputTokens,
 		OutputTokens:         usage.CompletionTokens,
 		CacheReadInputTokens: cacheReadTokens,
+		PromptTokensDetails:  provisionedTokenDetails(usage.PromptTokensDetails),
+		OutputTokensDetails:  provisionedTokenDetails(usage.CompletionTokensDetails),
+		ServiceTier:          completion.ServiceTier,
 	}
 }
 
-// anthropicResponse mirrors the openai-proxy convention of stashing
-// reasoning in a non-spec top-level side field (ReasoningContent) rather
-// than as an unsigned thinking block inside Content[]. The official
-// anthropic SDK refuses to parse thinking blocks without a `signature`,
-// which our upstream does not produce; the SDK's Message model accepts
-// unknown top-level fields (extra="allow"), so the side field is safe.
 type anthropicResponse struct {
 	ID               string         `json:"id"`
 	Type             string         `json:"type"`
 	Role             string         `json:"role"`
-	Content          []any          `json:"content"` // mix of anthropicTextBlock and anthropicToolUseBlock
+	Content          []any          `json:"content"`
 	Model            string         `json:"model"`
 	StopReason       *string        `json:"stop_reason"`
 	StopSequence     *string        `json:"stop_sequence"`

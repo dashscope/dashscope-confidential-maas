@@ -295,12 +295,13 @@ func (m *openAIMessage) UnmarshalJSON(data []byte) error {
 
 // non-streaming response
 type openAIResponse struct {
-	ID      string         `json:"id"`
-	Object  string         `json:"object"`
-	Created int64          `json:"created"`
-	Model   string         `json:"model"`
-	Choices []openAIChoice `json:"choices"`
-	Usage   openAIUsage    `json:"usage"`
+	ID          string         `json:"id"`
+	Object      string         `json:"object"`
+	Created     int64          `json:"created"`
+	Model       string         `json:"model"`
+	Choices     []openAIChoice `json:"choices"`
+	Usage       openAIUsage    `json:"usage"`
+	ServiceTier string         `json:"x_service_tier,omitempty"`
 }
 
 type openAIChoice struct {
@@ -335,10 +336,11 @@ type openAIError struct {
 
 // streaming chunk
 type openAIChunk struct {
-	ID      string         `json:"id"`
-	Object  string         `json:"object"`
-	Created int64          `json:"created"`
-	Model   string         `json:"model"`
-	Choices []openAIChoice `json:"choices"`
-	Usage   *openAIUsage   `json:"usage,omitempty"`
+	ID          string         `json:"id"`
+	Object      string         `json:"object"`
+	Created     int64          `json:"created"`
+	Model       string         `json:"model"`
+	Choices     []openAIChoice `json:"choices"`
+	Usage       *openAIUsage   `json:"usage,omitempty"`
+	ServiceTier string         `json:"x_service_tier,omitempty"`
 }

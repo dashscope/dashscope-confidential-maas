@@ -70,6 +70,7 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 	if completion.Chunks != nil {
 		chunk, more = <-completion.Chunks
 	}
+	sdk.SetPTUOverflowHeader(w.Header(), chunk.PTUOverflow || (!more && completion.PTUOverflow))
 	gatewayID := completion.RequestID
 	if !more {
 		if errorID := sdk.RequestIDFromError(completion.Error); errorID != "" {
@@ -77,6 +78,7 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 		}
 	}
 	if gatewayID != "" {
+		w.Header()["x-request-id"] = []string{gatewayID}
 		id = "msg_" + gatewayID
 		requestID = gatewayID
 	}
@@ -94,7 +96,7 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 		Model:        model,
 		StopReason:   nil, // null per Anthropic spec until message_delta finalizes it
 		StopSequence: nil,
-		Usage:        anthropicUsage{},
+		Usage:        anthropicUsage{ServiceTier: chunk.ServiceTier},
 	}
 	writeEvent("message_start", map[string]any{
 		"type":    "message_start",
@@ -111,8 +113,20 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 	nextAnthIdx := 0
 	nextStopIdx := 0
 	sawToolCall := false
+	// A thinking block after an open tool may close after later blocks have started.
+	openThinking := make(map[int]bool)
 
+	writeDelta := func(index int, kind, field, fragment string) {
+		writeEvent("content_block_delta", map[string]any{
+			"type": "content_block_delta", "index": index,
+			"delta": map[string]any{"type": kind + "_delta", field: fragment},
+		})
+	}
 	stopNextBlock := func() {
+		if openThinking[nextStopIdx] {
+			writeDelta(nextStopIdx, "signature", "signature", "")
+			delete(openThinking, nextStopIdx)
+		}
 		writeEvent("content_block_stop", map[string]any{"type": "content_block_stop", "index": nextStopIdx})
 		nextStopIdx++
 	}
@@ -126,18 +140,15 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 		textBlockIdx = -1
 		index := nextAnthIdx
 		nextAnthIdx++
+		if content["type"] == "thinking" {
+			content["signature"] = ""
+			openThinking[index] = true
+		}
 		writeEvent("content_block_start", map[string]any{
 			"type": "content_block_start", "index": index, "content_block": content,
 		})
 		return index
 	}
-	writeDelta := func(index int, kind, field, fragment string) {
-		writeEvent("content_block_delta", map[string]any{
-			"type": "content_block_delta", "index": index,
-			"delta": map[string]any{"type": kind + "_delta", field: fragment},
-		})
-	}
-
 	writeText := func(kind, text string) {
 		if textBlockIdx == -1 || textBlockKind != kind {
 			textBlockIdx = startBlock(map[string]any{"type": kind, kind: ""})
@@ -262,7 +273,7 @@ func (h *handler) writeStream(w http.ResponseWriter, completion *sdk.ChatComplet
 			"stop_reason":   stopReason,
 			"stop_sequence": stopSequence,
 		},
-		"usage": mapAnthropicUsage(completion.Usage),
+		"usage": mapAnthropicUsage(completion),
 	})
 
 	writeEvent("message_stop", map[string]any{"type": "message_stop"})

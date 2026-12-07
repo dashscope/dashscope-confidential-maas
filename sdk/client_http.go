@@ -37,6 +37,8 @@ import (
 const (
 	dashScopeSessionIDHeader         = "X-DashScope-SessionId"
 	dashScopeSDKUserAgentHeader      = "X-DashScope-CMaaS-User-Agent"
+	dashScopeInnerPTUOverflowHeader  = "x-dashscope-inner-ptu-overflow"
+	dashScopePTUOverflowHeader       = "x-dashscope-ptu-overflow"
 	httpSessionRecoveryRetries       = 2
 	httpKeyNegotiationRequestTimeout = 30 * time.Second
 	sessionKeyUnavailableCode        = "SessionKeyUnavailable"
@@ -87,9 +89,11 @@ type dashScopeGatewayHTTPRequest struct {
 
 // dashScopeGatewayHTTPResponse is the successful HTTP gateway response body.
 type dashScopeGatewayHTTPResponse struct {
-	RequestID string          `json:"request_id,omitempty"`
-	Output    json.RawMessage `json:"output,omitempty"`
-	Usage     json.RawMessage `json:"usage,omitempty"`
+	RequestID   string          `json:"request_id,omitempty"`
+	Output      json.RawMessage `json:"output,omitempty"`
+	Usage       json.RawMessage `json:"usage,omitempty"`
+	ServiceTier string          `json:"x_service_tier,omitempty"`
+	PTUOverflow bool            `json:"-"` // From the HTTP response headers.
 }
 
 // dashScopeGatewayHTTPErrorResponse is the HTTP gateway error response body.
@@ -387,22 +391,34 @@ func (t *httpTransport) performInference(ctx context.Context, session *httpSessi
 		return nil, err
 	}
 	httpResp, err := postDashScopeHTTP(ctx, t.http, t.client.endpoint, t.client.apiKey, session.sessionID, t.client.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(inferReq))
+	return decodeHTTPInference(httpResp, err, session.sessionKey, session.attestation)
+}
+
+// decodeHTTPInference retains the inference response metadata even when its body cannot be used.
+func decodeHTTPInference(httpResp *dashScopeGatewayHTTPResponse, err error, key []byte, attestation *AttestationResult) (*ChatCompletion, error) {
+	if httpResp == nil {
+		return nil, err
+	}
+	errorMetadata := func(requestID string) *ChatCompletion {
+		return &ChatCompletion{RequestID: requestID, Attestation: attestation, PTUOverflow: httpResp.PTUOverflow}
+	}
 	if err != nil {
-		return nil, decryptHTTPGatewayError(err, session.sessionKey)
+		err = decryptHTTPGatewayError(err, key)
+		return errorMetadata(RequestIDFromError(err)), err
 	}
 	resp := dashScopeMessageFromGatewayHTTP(httpResp)
 	if isErrorResponse(resp) {
-		return nil, withRequestID(responseError(resp, session.sessionKey), httpResp.RequestID)
+		return errorMetadata(httpResp.RequestID), withRequestID(responseError(resp, key), httpResp.RequestID)
 	}
-
 	output, usage, err := parseInferenceResponse(resp)
 	if err != nil {
-		return nil, withRequestID(err, httpResp.RequestID)
+		return errorMetadata(httpResp.RequestID), withRequestID(err, httpResp.RequestID)
 	}
-	completion, err := completionFromInferenceResponse(output, usage, session.sessionKey, session.attestation)
+	completion, err := completionFromInferenceResponse(output, usage, key, attestation)
 	if err != nil {
-		return nil, withRequestID(err, httpResp.RequestID)
+		return errorMetadata(httpResp.RequestID), withRequestID(err, httpResp.RequestID)
 	}
+	completion.applyPTUMetadata(resp.Payload.ServiceTier, httpResp.PTUOverflow)
 	completion.RequestID = httpResp.RequestID
 	return completion, nil
 }
@@ -481,6 +497,7 @@ func (t *httpTransport) performInferenceStream(ctx context.Context, session *htt
 			if err != nil {
 				debugf("http inference stream read failed session_id_hash=%q session_key_id_hash=%q request_id=%q attempt=%d delivered=%t recoverable=%t retry=%t error=%v", shortSessionID(currentSession.sessionID), shortSessionID(currentSession.sessionKeyID), completion.RequestID, attempt, delivered, isRecoverableHTTPSessionError(err), retry, err)
 				if retry && attempt < httpSessionRecoveryRetries {
+					completion.PTUOverflow = false
 					recoveredSession, recoverErr := t.recoverSession(streamCtx, currentSession, attempt > 0)
 					if recoverErr != nil {
 						completion.Error = recoverErr
@@ -499,6 +516,7 @@ func (t *httpTransport) performInferenceStream(ctx context.Context, session *htt
 					if buildErr != nil {
 						completion.Error = decryptHTTPGatewayError(buildErr, currentSession.sessionKey)
 						completion.RequestID = RequestIDFromError(completion.Error)
+						completion.PTUOverflow = httpResp != nil && httpPTUOverflow(httpResp.Header)
 						return
 					}
 					completion.RequestID = dashScopeHTTPGatewayRequestID("", httpResp.Header)
@@ -526,8 +544,15 @@ func (t *httpTransport) readStreamResponse(ctx context.Context, httpResp *http.R
 // readHTTPStreamResponse reads one SSE response body. It returns retry=true
 // when the failure happened before any chunk was delivered and is a
 // recoverable session error, so callers may re-negotiate and replay.
-func readHTTPStreamResponse(ctx context.Context, httpResp *http.Response, sessionID string, sessionKey []byte, sessionKeyID string, completion *ChatCompletion, chunks chan<- ChatCompletionChunk, delivered *bool) (bool, error) {
+func readHTTPStreamResponse(ctx context.Context, httpResp *http.Response, sessionID string, sessionKey []byte, sessionKeyID string, completion *ChatCompletion, chunks chan<- ChatCompletionChunk, delivered *bool) (retry bool, streamErr error) {
 	defer httpResp.Body.Close()
+	completion.PTUOverflow = httpPTUOverflow(httpResp.Header)
+	defer func() {
+		// A replay before the first delivered chunk can use a different capacity pool.
+		if retry {
+			completion.ServiceTier = ""
+		}
+	}()
 
 	scanner := bufio.NewScanner(httpResp.Body)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -651,6 +676,21 @@ func dashScopeGatewayRequestFromMessage(msg *DashScopeMessage) *dashScopeGateway
 	}
 }
 
+// SetPTUOverflowHeader adds the public response header for overflow requests.
+func SetPTUOverflowHeader(header http.Header, overflow bool) {
+	if overflow {
+		header[dashScopePTUOverflowHeader] = []string{"true"}
+	}
+}
+
+func httpPTUOverflow(header http.Header) bool {
+	value := header.Get(dashScopeInnerPTUOverflowHeader)
+	if value == "" {
+		value = header.Get(dashScopePTUOverflowHeader)
+	}
+	return value == "true"
+}
+
 func dashScopeMessageFromGatewayHTTP(resp *dashScopeGatewayHTTPResponse) *DashScopeMessage {
 	if resp == nil {
 		return nil
@@ -661,8 +701,9 @@ func dashScopeMessageFromGatewayHTTP(resp *dashScopeGatewayHTTPResponse) *DashSc
 			StatusName: "Success",
 		},
 		Payload: DashScopePayload{
-			Output: resp.Output,
-			Usage:  resp.Usage,
+			Output:      resp.Output,
+			Usage:       resp.Usage,
+			ServiceTier: resp.ServiceTier,
 		},
 	}
 }
@@ -700,17 +741,17 @@ func postDashScopeHTTP(ctx context.Context, client *http.Client, endpoint, apiKe
 	}
 	defer httpResp.Body.Close()
 
+	resp := dashScopeGatewayHTTPResponse{PTUOverflow: httpPTUOverflow(httpResp.Header)}
 	body, err := io.ReadAll(httpResp.Body)
 	if err != nil {
-		return nil, withRequestID(fmt.Errorf("failed to read HTTP response: %w", err), dashScopeHTTPGatewayRequestID("", httpResp.Header))
+		return &resp, withRequestID(fmt.Errorf("failed to read HTTP response: %w", err), dashScopeHTTPGatewayRequestID("", httpResp.Header))
 	}
 
 	if httpResp.StatusCode != http.StatusOK {
-		return nil, dashScopeGatewayHTTPError(httpResp.StatusCode, body, httpResp.Header)
+		return &resp, dashScopeGatewayHTTPError(httpResp.StatusCode, body, httpResp.Header)
 	}
-	var resp dashScopeGatewayHTTPResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, withRequestID(fmt.Errorf("failed to decode HTTP response: %w", err), dashScopeHTTPGatewayRequestID("", httpResp.Header))
+		return &resp, withRequestID(fmt.Errorf("failed to decode HTTP response: %w", err), dashScopeHTTPGatewayRequestID("", httpResp.Header))
 	}
 	resp.RequestID = dashScopeHTTPGatewayRequestID(resp.RequestID, httpResp.Header)
 	return &resp, nil
@@ -743,7 +784,7 @@ func postDashScopeHTTPStream(ctx context.Context, client *http.Client, endpoint,
 	if httpResp.StatusCode != http.StatusOK && !responseIsSSE {
 		defer httpResp.Body.Close()
 		body, _ := io.ReadAll(io.LimitReader(httpResp.Body, 4096))
-		return nil, dashScopeGatewayHTTPError(httpResp.StatusCode, body, httpResp.Header)
+		return httpResp, dashScopeGatewayHTTPError(httpResp.StatusCode, body, httpResp.Header)
 	}
 	return httpResp, nil
 }

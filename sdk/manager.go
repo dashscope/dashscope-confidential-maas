@@ -288,6 +288,7 @@ func NewSessionManager(opts *SessionManagerOptions) (*SessionManager, error) {
 // own ID; later recoveries mint fresh random session IDs, so a batch of
 // conflicting requests scatters across backend machines instead of staying
 // pinned to a fixed backup lane.
+// On failure, Chat returns a completion only when the inference response reported PTU overflow.
 func (m *SessionManager) Chat(ctx context.Context, model string, headers http.Header, req *ChatCompletionRequest) (*ChatCompletion, error) {
 	// Fixed-key managers own a single credential and retain the existing session
 	// ID derivation. Only passthrough needs credential-scoped session identities.
@@ -351,10 +352,10 @@ func (m *SessionManager) Chat(ctx context.Context, model string, headers http.He
 			}
 		}
 	}
-	if chatErr != nil {
+	if chatErr != nil && (completion == nil || !completion.PTUOverflow) {
 		return nil, chatErr
 	}
-	return completion, nil
+	return completion, chatErr
 }
 
 // requestBearerAPIKey parses the authorization envelope, not the API key format.

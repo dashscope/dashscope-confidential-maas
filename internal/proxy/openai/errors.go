@@ -105,7 +105,11 @@ func sdkErrorContract(err error, requestID string) (int, string, string, string)
 }
 
 func writeSDKError(w http.ResponseWriter, err error, requestID string) {
-	status, message, code, requestID := sdkErrorContract(err, requestID)
+	status, message, code, gatewayID := sdkErrorContract(err, "")
+	if gatewayID != "" {
+		w.Header()["x-request-id"] = []string{gatewayID}
+		requestID = gatewayID
+	}
 	writeOpenAIError(w, status, message, code, requestID)
 }
 

@@ -83,6 +83,9 @@ func (h *handler) responses(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	completion, err := h.manager.Chat(ctx, backendModel, r.Header, sdkReq)
 	if err != nil {
+		if completion != nil {
+			sdk.SetPTUOverflowHeader(w.Header(), completion.PTUOverflow)
+		}
 		log.Printf("[WARN] request failed local_request_id=%q id=%s request_id=%s phase=manager_chat duration_ms=%d error=%v", requestID, respID, sdk.RequestIDFromError(err), time.Since(requestStartedAt).Milliseconds(), err)
 		writeSDKError(w, err, requestID)
 		return
@@ -98,6 +101,7 @@ func (h *handler) responses(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		if completion.RequestID != "" {
+			w.Header()["x-request-id"] = []string{completion.RequestID}
 			respID = "resp_" + completion.RequestID
 		}
 		log.Printf("[INFO] cmaas request mapped local_request_id=%q id=%s request_id=%s stream=false", requestID, respID, completion.RequestID)
@@ -111,6 +115,7 @@ func (h *handler) responses(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) writeResponsesResult(w http.ResponseWriter, completion *sdk.ChatCompletion, req *responseapi.ResponsesRequest, respID, responseModel string) {
+	sdk.SetPTUOverflowHeader(w.Header(), completion.PTUOverflow)
 	result := *completion
 	result.ToolCalls = ensureToolCallIDs(completion.ToolCalls)
 	resp := responseapi.ResponseFromCompletion(&result, respID, responseModel, req, responsesLogprobs(completion.Logprobs, req.TopLogprobs))
@@ -131,8 +136,12 @@ func (h *handler) writeResponsesStream(w http.ResponseWriter, completion *sdk.Ch
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
+	var serviceTier string
 	sequence := 0
 	writeEvent := func(ev responseapi.ResponsesSSEEvent) error {
+		if ev.Response != nil && ev.Response.Status != "failed" {
+			ev.Response.ServiceTier = serviceTier
+		}
 		ev.SequenceNumber = sequence
 		sequence++
 		data, err := json.Marshal(ev)
@@ -153,6 +162,7 @@ func (h *handler) writeResponsesStream(w http.ResponseWriter, completion *sdk.Ch
 	if completion.Chunks != nil {
 		chunk, more = <-completion.Chunks
 	}
+	sdk.SetPTUOverflowHeader(w.Header(), chunk.PTUOverflow || (!more && completion.PTUOverflow))
 	gatewayID := completion.RequestID
 	if !more {
 		if errorID := sdk.RequestIDFromError(completion.Error); errorID != "" {
@@ -161,9 +171,11 @@ func (h *handler) writeResponsesStream(w http.ResponseWriter, completion *sdk.Ch
 	}
 	localID := strings.TrimPrefix(respID, "resp_")
 	if gatewayID != "" {
+		w.Header()["x-request-id"] = []string{gatewayID}
 		respID = "resp_" + gatewayID
 	}
 	log.Printf("[INFO] cmaas request mapped local_request_id=%q id=%s request_id=%s stream=true", localID, respID, gatewayID)
+	serviceTier = chunk.ServiceTier
 	conv := responseapi.NewChatStreamConverter(respID, responseModel, req)
 	for _, ev := range conv.OnStart() {
 		if err := writeEvent(ev); err != nil {
@@ -193,6 +205,7 @@ func (h *handler) writeResponsesStream(w http.ResponseWriter, completion *sdk.Ch
 
 	conv.OnFinish(completion.FinishReason)
 	conv.AddFinishLogprobs(responsesLogprobs(completion.FinishLogprobs, req.TopLogprobs))
+	serviceTier = completion.ServiceTier
 	conv.SetUsage(responseapi.UsageFromSDK(&completion.Usage))
 
 	for _, ev := range conv.OnDone() {

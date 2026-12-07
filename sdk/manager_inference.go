@@ -35,11 +35,18 @@ func (st *modelState) chat(ctx context.Context, m *SessionManager, apiKey, base,
 		debugf("manager inference request started model=%q session_id_hash=%q session_key_id_hash=%q attempt=%d", st.model, shortSessionID(s.ID), shortSessionID(s.KeyID), attempt)
 		var fnErr error
 		completion, fnErr = m.performInference(ctx, st, apiKey, s, req)
+		// A replay discards this attempt's response, even if renegotiation fails.
+		if attempt < m.maxRetries && isRecoverableHTTPSessionError(fnErr) {
+			completion = nil
+		}
 		return fnErr
 	})
 	if err != nil {
 		debugf("manager inference failed model=%q session_id_hash=%q request_id=%q error=%v", st.model, shortSessionID(session.ID), RequestIDFromError(err), err)
-		return managerCompletionForError(session, err), err
+		if completion == nil {
+			completion = managerCompletionForError(session, err)
+		}
+		return completion, err
 	}
 	if completion != nil && completion.Attestation == nil {
 		completion.Attestation = session.Attestation
@@ -90,23 +97,7 @@ func (m *SessionManager) performInference(ctx context.Context, st *modelState, a
 		return nil, err
 	}
 	httpResp, err := postDashScopeHTTP(ctx, m.httpClient, st.endpoint, apiKey, session.ID, m.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(inferReq))
-	if err != nil {
-		return nil, decryptHTTPGatewayError(err, session.Key)
-	}
-	resp := dashScopeMessageFromGatewayHTTP(httpResp)
-	if isErrorResponse(resp) {
-		return nil, withRequestID(responseError(resp, session.Key), httpResp.RequestID)
-	}
-	output, usage, err := parseInferenceResponse(resp)
-	if err != nil {
-		return nil, withRequestID(err, httpResp.RequestID)
-	}
-	completion, err := completionFromInferenceResponse(output, usage, session.Key, session.Attestation)
-	if err != nil {
-		return nil, withRequestID(err, httpResp.RequestID)
-	}
-	completion.RequestID = httpResp.RequestID
-	return completion, nil
+	return decodeHTTPInference(httpResp, err, session.Key, session.Attestation)
 }
 
 func (st *modelState) performInferenceStream(ctx context.Context, m *SessionManager, apiKey, base string, session *Session, req *ChatCompletionRequest) (*ChatCompletion, error) {
@@ -137,6 +128,9 @@ func (st *modelState) performInferenceStream(ctx context.Context, m *SessionMana
 		if openErr != nil {
 			openErr = decryptHTTPGatewayError(openErr, s.Key)
 			debugf("manager inference stream open failed model=%q session_id_hash=%q request_id=%q attempt=%d recoverable=%t error=%v", st.model, shortSessionID(s.ID), RequestIDFromError(openErr), attempt, isRecoverableHTTPSessionError(openErr), openErr)
+			if attempt == m.maxRetries || !isRecoverableHTTPSessionError(openErr) {
+				httpResp = resp
+			}
 			return openErr
 		}
 		debugf("manager inference stream opened model=%q session_id_hash=%q session_key_id_hash=%q request_id=%q attempt=%d", st.model, shortSessionID(s.ID), shortSessionID(s.KeyID), dashScopeHTTPGatewayRequestID("", resp.Header), attempt)
@@ -144,6 +138,9 @@ func (st *modelState) performInferenceStream(ctx context.Context, m *SessionMana
 		return nil
 	})
 	if err != nil {
+		if httpResp != nil && httpPTUOverflow(httpResp.Header) {
+			return &ChatCompletion{PTUOverflow: true, RequestID: RequestIDFromError(err), Attestation: currentSession.Attestation}, err
+		}
 		return nil, err
 	}
 
@@ -176,6 +173,7 @@ func (st *modelState) performInferenceStream(ctx context.Context, m *SessionMana
 			}
 			debugf("manager inference stream read failed model=%q session_id_hash=%q request_id=%q attempt=%d delivered=%t retry=%t error=%v", st.model, shortSessionID(currentSession.ID), completion.RequestID, attempt, delivered, retry, readErr)
 			for retry && attempt < m.maxRetries {
+				completion.PTUOverflow = false
 				recovered, recoverErr := st.refreshSession(streamCtx, m, apiKey, base, recoveryTarget(base, currentSession, attempt), currentSession)
 				if recoverErr != nil {
 					completion.Error = recoverErr
@@ -198,6 +196,7 @@ func (st *modelState) performInferenceStream(ctx context.Context, m *SessionMana
 				}
 				reopenErr = decryptHTTPGatewayError(reopenErr, currentSession.Key)
 				completion.RequestID = RequestIDFromError(reopenErr)
+				completion.PTUOverflow = httpResp != nil && httpPTUOverflow(httpResp.Header)
 				// A failed reopen is this attempt's outcome: keep recovering
 				// while budget remains (nothing was delivered, so replay is
 				// safe) instead of aborting the stream early.

@@ -24,7 +24,7 @@ import (
 const SDKProduct = "cmaas-go-sdk"
 
 // SDKVersion is the released version represented by the current source tree.
-const SDKVersion = "v0.3.5"
+const SDKVersion = "v0.3.6"
 
 var (
 	resolvedVersionOnce sync.Once

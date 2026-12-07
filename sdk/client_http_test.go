@@ -593,6 +593,57 @@ func TestDecryptHTTPGatewayErrorPreservesMetadata(t *testing.T) {
 	assert.Equal(t, "req-http-400", apiErr.RequestID)
 }
 
+// TestManagerChatOverflowOnError verifies the result returned alongside a failed inference.
+func TestManagerChatOverflowOnError(t *testing.T) {
+	for _, overflow := range []bool{false, true} {
+		state := newHTTPRecoveryTestServer(t)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req dashScopeGatewayHTTPRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			if req.Input["action"] == "key_negotiation" {
+				state.handleKeyNegotiation(w, r, req)
+				return
+			}
+			if overflow {
+				w.Header().Set(dashScopeInnerPTUOverflowHeader, "true")
+			}
+			http.Error(w, "inference failed", http.StatusBadRequest)
+		}))
+		t.Cleanup(server.Close)
+		mgr := newSessionManagerForTest(t, server.URL, state, nil)
+		t.Cleanup(func() { assert.NoError(t, mgr.Close()) })
+		for _, stream := range []bool{false, true} {
+			got, err := mgr.Chat(context.Background(), "test-model", nil, &ChatCompletionRequest{
+				Messages: []Message{{Role: "user", Content: "hello"}}, Stream: stream,
+			})
+			require.Error(t, err)
+			if overflow {
+				require.NotNil(t, got)
+				assert.True(t, got.PTUOverflow)
+			} else {
+				assert.Nil(t, got)
+			}
+		}
+	}
+}
+
+// TestDecodeHTTPInferenceInvalidCiphertext retains the header and the local error's request ID.
+func TestDecodeHTTPInferenceInvalidCiphertext(t *testing.T) {
+	for _, id := range []string{"req-bad-ciphertext", ""} {
+		for _, overflow := range []bool{false, true} {
+			response := &dashScopeGatewayHTTPResponse{PTUOverflow: overflow}
+			gatewayErr := &APIError{StatusCode: http.StatusBadRequest, Message: encryptedBackendErrorStatusPrefix + "!", RequestID: id}
+			completion, err := decodeHTTPInference(response, gatewayErr, []byte("0123456789abcdef0123456789abcdef"), nil)
+			require.ErrorContains(t, err, "failed to decrypt HTTP gateway error")
+			assert.Nil(t, apiErrorFrom(err))
+			assert.Equal(t, id, RequestIDFromError(err))
+			require.NotNil(t, completion)
+			assert.Equal(t, id, completion.RequestID)
+			assert.Equal(t, overflow, completion.PTUOverflow)
+		}
+	}
+}
+
 // TestReadStreamResponsePreservesHTTPErrorStatus covers unmarked gateway errors and event status precedence.
 func TestReadStreamResponsePreservesHTTPErrorStatus(t *testing.T) {
 	for _, status := range []int{400, 401, 403, 404, 413, 422, 429, 500} {
@@ -941,5 +992,25 @@ func TestSDKProxyGatewayIsolation(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// TestHTTPPTUOverflow verifies gateway header precedence and absence semantics.
+func TestHTTPPTUOverflow(t *testing.T) {
+	for _, tc := range []struct {
+		inner, public string
+		want          bool
+	}{
+		{"true", "", true}, {"", "true", true}, {"false", "true", false},
+		{"", "false", false}, {"", "", false},
+	} {
+		header := make(http.Header)
+		if tc.inner != "" {
+			header.Set("x-dashscope-inner-ptu-overflow", tc.inner)
+		}
+		if tc.public != "" {
+			header.Set("x-dashscope-ptu-overflow", tc.public)
+		}
+		assert.Equal(t, tc.want, httpPTUOverflow(header), "inner=%q public=%q", tc.inner, tc.public)
 	}
 }

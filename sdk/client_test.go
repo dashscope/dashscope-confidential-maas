@@ -1996,13 +1996,6 @@ func collectReasoningTestResponse(t *testing.T, c *ChatCompletion, stream bool) 
 
 func reasoningTestGateway(t *testing.T, state *httpRecoveryTestServer, ws bool, preserveHistory func() bool) http.Handler {
 	t.Helper()
-	negotiate := func(r *http.Request, req dashScopeGatewayHTTPRequest) dashScopeGatewayHTTPResponse {
-		recorder := httptest.NewRecorder()
-		state.handleKeyNegotiation(recorder, r, req)
-		var response dashScopeGatewayHTTPResponse
-		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
-		return response
-	}
 	infer := func(req dashScopeGatewayHTTPRequest, key []byte) []dashScopeGatewayHTTPResponse {
 		var messages []Message
 		raw, err := json.Marshal(req.Input["messages"])
@@ -2063,6 +2056,18 @@ func reasoningTestGateway(t *testing.T, state *httpRecoveryTestServer, ws bool, 
 		}
 		return responses
 	}
+	return inferenceTestGateway(t, state, ws, infer)
+}
+
+func inferenceTestGateway(t *testing.T, state *httpRecoveryTestServer, ws bool, infer func(dashScopeGatewayHTTPRequest, []byte) []dashScopeGatewayHTTPResponse) http.Handler {
+	t.Helper()
+	negotiate := func(r *http.Request, req dashScopeGatewayHTTPRequest) dashScopeGatewayHTTPResponse {
+		recorder := httptest.NewRecorder()
+		state.handleKeyNegotiation(recorder, r, req)
+		var response dashScopeGatewayHTTPResponse
+		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+		return response
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !ws {
 			var req dashScopeGatewayHTTPRequest
@@ -2075,6 +2080,9 @@ func reasoningTestGateway(t *testing.T, state *httpRecoveryTestServer, ws bool, 
 			key := state.sessionKeys[httpRecoverySessionKey{sessionID: r.Header.Get(dashScopeSessionIDHeader), keyID: req.Input["session_key_id"].(string)}]
 			state.mu.Unlock()
 			for _, resp := range infer(req, key) {
+				if resp.PTUOverflow {
+					w.Header().Set("x-dashscope-inner-ptu-overflow", "true")
+				}
 				if req.Parameters["stream"] == true {
 					w.Header().Set("Content-Type", "text/event-stream")
 					fmt.Fprintf(w, "data: %s\n\n", mustMarshalString(t, resp))
@@ -2112,7 +2120,15 @@ func reasoningTestGateway(t *testing.T, state *httpRecoveryTestServer, ws bool, 
 				require.NoError(t, conn.WriteJSON(DashScopeMessage{Header: DashScopeHeader{Event: "result-generated", StatusCode: 200}, Payload: DashScopePayload{Output: resp.Output}}))
 			} else {
 				for _, resp := range infer(*req, key) {
-					require.NoError(t, conn.WriteJSON(DashScopeMessage{Header: DashScopeHeader{Event: "result-generated", StatusCode: 200}, Payload: DashScopePayload{Output: resp.Output, Usage: resp.Usage}}))
+					payload := map[string]any{"output": resp.Output, "usage": resp.Usage}
+					if resp.ServiceTier != "" {
+						payload["x_service_tier"] = resp.ServiceTier
+					}
+					header := DashScopeHeader{Event: "result-generated", StatusCode: 200}
+					if resp.PTUOverflow {
+						header.Attributes = map[string]any{"x-dashscope-inner-ptu-overflow": "true"}
+					}
+					require.NoError(t, conn.WriteJSON(map[string]any{"header": header, "payload": payload}))
 				}
 			}
 		}
@@ -2523,6 +2539,7 @@ func TestHTTPStreamRetryRequestID(t *testing.T) {
 					if n == 1 {
 						w.Header().Set("X-Request-Id", "initial")
 						w.Header().Set("Content-Type", "text/event-stream")
+						_, _ = fmt.Fprint(w, "data: {\"x_service_tier\":\"ptu_fast\",\"output\":{\"choices\":[]}}\n\n")
 						_, _ = fmt.Fprint(w, "event:error\n:HTTP_STATUS/422\ndata:{\"code\":\"UnprocessableEntity\",\"message\":\"Failed to decrypt request payload.\"}\n\n")
 						return
 					}
@@ -2555,11 +2572,13 @@ func TestHTTPStreamRetryRequestID(t *testing.T) {
 				require.NoError(t, err)
 				var chunks []string
 				for chunk := range completion.Chunks {
+					assert.Empty(t, chunk.ServiceTier)
 					chunks = append(chunks, chunk.Content)
 				}
 				state.mu.Lock()
 				assert.Equal(t, 2, state.inferences)
 				state.mu.Unlock()
+				assert.Empty(t, completion.ServiceTier)
 				assert.Equal(t, "initial", completion.InitialRequestID)
 				assert.Equal(t, outcome.id, completion.RequestID)
 				if outcome.fail {
@@ -2570,6 +2589,79 @@ func TestHTTPStreamRetryRequestID(t *testing.T) {
 					require.NoError(t, completion.Error)
 					assert.Equal(t, []string{"answer"}, chunks)
 				}
+			})
+		}
+	}
+}
+
+// TestChatReservedServiceTier exercises the same response metadata on HTTP and WS.
+func TestChatReservedServiceTier(t *testing.T) {
+	for _, tc := range []struct {
+		transport string
+		overflow  bool
+		wantTier  string
+	}{
+		{"HTTP", false, "ptu_fast"}, {"HTTP", true, ""},
+		{"WS", false, "ptu_fast"}, {"WS", true, ""},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t/overflow=%t", tc.transport, stream, tc.overflow), func(t *testing.T) {
+				state := newHTTPRecoveryTestServer(t)
+				gateway := inferenceTestGateway(t, state, tc.transport == "WS", func(req dashScopeGatewayHTTPRequest, key []byte) []dashScopeGatewayHTTPResponse {
+					content, err := encryptContent("hello", key)
+					require.NoError(t, err)
+					msg := &ResponseMessage{Role: "assistant", Content: content}
+					usage := json.RawMessage(`{"input_tokens":100,"output_tokens":10,"total_tokens":110,"prompt_tokens_details":{"provisioned_tokens":80},"output_tokens_details":{"provisioned_tokens":10}}`)
+					if tc.overflow {
+						usage = json.RawMessage(`{"input_tokens":100,"output_tokens":10,"total_tokens":110}`)
+					}
+					choice := InferenceChoice{Message: msg, FinishReason: "stop"}
+					if !stream {
+						return []dashScopeGatewayHTTPResponse{{Output: json.RawMessage(mustMarshalString(t, InferenceOutput{Choices: []InferenceChoice{choice}})), Usage: usage, ServiceTier: "ptu_fast", PTUOverflow: tc.overflow}}
+					}
+					delta := InferenceOutput{Choices: []InferenceChoice{{Delta: msg}}}
+					return []dashScopeGatewayHTTPResponse{
+						{Output: json.RawMessage(`{"choices":[]}`), ServiceTier: "ptu_fast", PTUOverflow: tc.overflow},
+						{Output: json.RawMessage(mustMarshalString(t, delta))},
+						{Output: json.RawMessage(`{"choices":[{"finish_reason":"stop"}]}`), Usage: usage},
+					}
+				})
+				server := httptest.NewServer(gateway)
+				defer server.Close()
+				endpoint := server.URL + "/api/v1/services"
+				if tc.transport == "WS" {
+					endpoint = "ws" + strings.TrimPrefix(server.URL, "http")
+				}
+				client, err := NewClient(&Options{Endpoint: endpoint, APIKey: "test", Model: "test-model", DisableTransparencyReport: true})
+				require.NoError(t, err)
+				defer client.Close()
+				client.addPubKeyCache(state.serverPubKeyPEM, &AttestationResult{VerifiedAt: time.Now()})
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				completion, err := client.Chat(ctx, &ChatCompletionRequest{Stream: stream, Messages: []Message{{Role: "user", Content: "hi"}}})
+				require.NoError(t, err)
+				if stream {
+					var reply string
+					for chunk := range completion.Chunks {
+						assert.Equal(t, tc.wantTier, chunk.ServiceTier)
+						assert.Equal(t, tc.overflow, chunk.PTUOverflow)
+						reply += chunk.Content
+					}
+					require.NoError(t, completion.Error)
+					assert.Equal(t, "hello", reply)
+				} else {
+					assert.Equal(t, "hello", completion.Content)
+				}
+				assert.Equal(t, tc.wantTier, completion.ServiceTier)
+				assert.Equal(t, tc.overflow, completion.PTUOverflow)
+				assert.Equal(t, 110, completion.Usage.TotalTokens)
+				if tc.overflow {
+					assert.NotContains(t, completion.Usage.PromptTokensDetails, "provisioned_tokens")
+					assert.NotContains(t, completion.Usage.CompletionTokensDetails, "provisioned_tokens")
+					return
+				}
+				assert.Equal(t, float64(80), completion.Usage.PromptTokensDetails["provisioned_tokens"])
+				assert.Equal(t, float64(10), completion.Usage.CompletionTokensDetails["provisioned_tokens"])
 			})
 		}
 	}

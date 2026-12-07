@@ -96,6 +96,7 @@ func ResponseFromCompletion(completion *sdk.ChatCompletion, id, model string, re
 		Output:            output,
 		Usage:             UsageFromSDK(&completion.Usage),
 		IncompleteDetails: details,
+		ServiceTier:       completion.ServiceTier,
 	}
 	if req != nil {
 		result.Reasoning = req.Reasoning

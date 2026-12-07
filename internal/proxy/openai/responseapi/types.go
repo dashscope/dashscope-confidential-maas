@@ -285,6 +285,7 @@ type ResponsesResponse struct {
 	MaxOutputTokens   *int                        `json:"max_output_tokens"`
 	IncompleteDetails *ResponsesIncompleteDetails `json:"incomplete_details"`
 	Error             *ResponsesError             `json:"error,omitempty"`
+	ServiceTier       string                      `json:"x_service_tier,omitempty"`
 }
 
 // ResponsesIncompleteDetails records token-limit truncation.

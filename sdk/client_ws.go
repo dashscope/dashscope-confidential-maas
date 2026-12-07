@@ -351,6 +351,7 @@ func (t *webSocketTransport) performInference(ctx context.Context, session *webS
 	if err != nil {
 		return nil, err
 	}
+	completion.applyPTUMetadata(resp.Payload.ServiceTier, resp.Header.Attributes[dashScopeInnerPTUOverflowHeader] == "true")
 	completion.TaskID = session.taskID
 	if !t.client.reuseSession {
 		if err := finishTaskAllowLegacyUnsupported(session); err != nil {
@@ -432,6 +433,7 @@ func (t *webSocketTransport) performInferenceStream(ctx context.Context, session
 				return
 			}
 			if isErrorResponse(&resp) {
+				completion.applyPTUMetadata("", resp.Header.Attributes[dashScopeInnerPTUOverflowHeader] == "true")
 				completion.Error = webSocketResponseError(&resp, session.sessionKey)
 				return
 			}

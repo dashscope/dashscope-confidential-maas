@@ -66,7 +66,11 @@ func writeAnthropicError(w http.ResponseWriter, status int, errType, msg, reques
 // mirroring openai-proxy's writeSDKError. ValidationError -> 400; APIError ->
 // its own status code; everything else -> 500 api_error.
 func writeSDKError(w http.ResponseWriter, err error, requestID string) {
-	status, errType, message, requestID := anthropicSDKErrorDetails(err, requestID)
+	status, errType, message, gatewayID := anthropicSDKErrorDetails(err, "")
+	if gatewayID != "" {
+		w.Header()["x-request-id"] = []string{gatewayID}
+		requestID = gatewayID
+	}
 	writeAnthropicError(w, status, errType, message, requestID)
 }
 

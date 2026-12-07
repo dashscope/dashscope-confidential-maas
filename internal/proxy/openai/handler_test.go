@@ -1437,12 +1437,13 @@ func TestWriteStreamPreservesBackendToolCallFinishReason(t *testing.T) {
 // TestWriteStreamToolCallFirstUsesSSEHeaders verifies a tool-only first chunk commits the streaming response headers.
 func TestWriteStreamToolCallFirstUsesSSEHeaders(t *testing.T) {
 	chunks := make(chan sdk.ChatCompletionChunk, 1)
-	chunks <- sdk.ChatCompletionChunk{ToolCalls: []sdk.ToolCallDelta{{Index: 0, ID: "call_1", Type: "function", Name: "lookup", Arguments: `{}`}}}
+	chunks <- sdk.ChatCompletionChunk{ServiceTier: "ptu_fast", ToolCalls: []sdk.ToolCallDelta{{Index: 0, ID: "call_1", Type: "function", Name: "lookup", Arguments: `{}`}}}
 	close(chunks)
 
 	rr := httptest.NewRecorder()
 	(&handler{}).writeStream(rr, &sdk.ChatCompletion{
 		Chunks:        chunks,
+		ServiceTier:   "ptu_fast",
 		FinishChoices: []sdk.ChatCompletionChoice{{Index: 0, FinishReason: "tool_calls"}},
 	}, "chatcmpl-test", 123, "main", false, false, false, false, nil)
 
@@ -1456,6 +1457,7 @@ func TestWriteStreamToolCallFirstUsesSSEHeaders(t *testing.T) {
 
 	events := streamDataEvents(rr.Body.String())
 	require.Len(t, events, 2)
+	assert.Contains(t, events[0], `"x_service_tier":"ptu_fast"`)
 	assert.Contains(t, events[0], `"tool_calls"`)
 }
 
@@ -1557,12 +1559,13 @@ func TestWriteStreamMapsLegacyFunctionCallFinishReason(t *testing.T) {
 // TestWriteStreamLegacyFunctionCallFirstUsesSSEHeaders verifies the legacy function-call path initializes the stream too.
 func TestWriteStreamLegacyFunctionCallFirstUsesSSEHeaders(t *testing.T) {
 	chunks := make(chan sdk.ChatCompletionChunk, 1)
-	chunks <- sdk.ChatCompletionChunk{ToolCalls: []sdk.ToolCallDelta{{Index: 0, ID: "call_1", Type: "function", Name: "lookup", Arguments: `{}`}}}
+	chunks <- sdk.ChatCompletionChunk{ServiceTier: "ptu_fast", ToolCalls: []sdk.ToolCallDelta{{Index: 0, ID: "call_1", Type: "function", Name: "lookup", Arguments: `{}`}}}
 	close(chunks)
 
 	rr := httptest.NewRecorder()
 	(&handler{}).writeStream(rr, &sdk.ChatCompletion{
 		Chunks:        chunks,
+		ServiceTier:   "ptu_fast",
 		FinishChoices: []sdk.ChatCompletionChoice{{Index: 0, FinishReason: "tool_calls"}},
 	}, "chatcmpl-test", 123, "main", false, false, true, false, nil)
 
@@ -1575,6 +1578,7 @@ func TestWriteStreamLegacyFunctionCallFirstUsesSSEHeaders(t *testing.T) {
 
 	events := streamDataEvents(rr.Body.String())
 	require.Len(t, events, 2)
+	assert.Contains(t, events[0], `"x_service_tier":"ptu_fast"`)
 	assert.Contains(t, events[0], `"function_call"`)
 }
 
@@ -1677,6 +1681,7 @@ func TestWriteStreamHTTPErrorUsesGatewayRequestID(t *testing.T) {
 	var env openAIErrorResponse
 	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &env))
 	assert.Equal(t, "gateway-request-id", env.RequestID)
+	assert.Equal(t, []string{"gateway-request-id"}, rr.Result().Header["x-request-id"])
 }
 
 func TestWriteStreamHTTPUsesRetriedGatewayRequestID(t *testing.T) {
@@ -1698,6 +1703,7 @@ func TestWriteStreamHTTPUsesRetriedGatewayRequestID(t *testing.T) {
 
 	events := streamDataEvents(rr.Body.String())
 	require.Len(t, events, 3)
+	assert.Equal(t, []string{"retry-request-id"}, rr.Result().Header["x-request-id"])
 	for _, event := range events {
 		var chunk openAIChunk
 		require.NoError(t, json.Unmarshal([]byte(event), &chunk))
@@ -1767,6 +1773,7 @@ func TestWriteStreamHTTPErrorBeforeFirstChunkUsesErrorRequestID(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &env))
 	assert.Equal(t, "chatcmpl-retry-request-id", env.ID)
 	assert.Equal(t, "retry-request-id", env.RequestID)
+	assert.Equal(t, []string{"retry-request-id"}, rr.Result().Header["x-request-id"])
 }
 
 func TestWriteStreamHTTPEmptySuccessUsesLatestGatewayRequestID(t *testing.T) {
@@ -1782,6 +1789,7 @@ func TestWriteStreamHTTPEmptySuccessUsesLatestGatewayRequestID(t *testing.T) {
 
 	events := streamDataEvents(rr.Body.String())
 	require.Len(t, events, 2)
+	assert.Equal(t, []string{"retry-request-id"}, rr.Result().Header["x-request-id"])
 	for _, event := range events {
 		var chunk openAIChunk
 		require.NoError(t, json.Unmarshal([]byte(event), &chunk))
@@ -1816,6 +1824,7 @@ func TestWriteStreamHTTPErrorAfterChunkUsesRetriedGatewayRequestID(t *testing.T)
 	var env openAIErrorResponse
 	require.NoError(t, json.Unmarshal([]byte(events[2]), &env))
 	assert.Equal(t, "retry-request-id", env.RequestID)
+	assert.Equal(t, []string{"retry-request-id"}, rr.Result().Header["x-request-id"])
 }
 
 func TestWriteCompletionsStreamHTTPUsesRetriedGatewayRequestID(t *testing.T) {
@@ -2236,6 +2245,7 @@ func TestWriteSDKErrorMapsValidationErrorTo400(t *testing.T) {
 	assert.Equal(t, "invalid_request_error", env.Error.Type)
 	assert.Equal(t, "invalid_parameter_error", env.Error.Code)
 	assert.Equal(t, "task-1", env.RequestID)
+	assert.NotContains(t, rr.Result().Header, "x-request-id")
 }
 
 func TestWriteSDKErrorMapsAPIErrorWithStatusCode(t *testing.T) {
@@ -2621,4 +2631,64 @@ func TestChatRequestAllowsSeparateContent(t *testing.T) {
 	var req openAIChatRequest
 	require.NoError(t, json.Unmarshal([]byte(`{"model":"test-model","messages":[{"role":"user","content":[{"type":"text","text":"","image_url":null},{"type":"image_url","text":"","image_url":{"url":"data:image/png;base64,aGVsbG8="},"max_pixels":65536}]}]}`), &req))
 	assert.NoError(t, validateChatRequestSemantics(&req))
+}
+
+// TestChatCompletionsServiceTier checks the customer JSON and SSE through the HTTP SessionManager.
+func TestChatCompletionsServiceTier(t *testing.T) {
+	for _, tier := range []string{"ptu_default", ""} {
+		for _, mode := range []string{"json", "sse-default", "sse-usage", "sse-no-usage"} {
+			t.Run(tier+"/"+mode, func(t *testing.T) {
+				backend := newFakeBackend(t, "hello")
+				backend.serviceTier = tier
+				if tier != "" {
+					backend.usageRaw = json.RawMessage(`{"input_tokens":100,"output_tokens":10,"total_tokens":110,"prompt_tokens_details":{"provisioned_tokens":80},"output_tokens_details":{"provisioned_tokens":10}}`)
+				}
+				h, cleanup := newSessionManagerHandler(t, backend)
+				defer cleanup()
+				body := map[string]any{"model": "test-model", "messages": []map[string]string{{"role": "user", "content": "hi"}}}
+				if mode != "json" {
+					body["stream"] = true
+				}
+				if mode == "sse-usage" || mode == "sse-no-usage" {
+					body["stream_options"] = map[string]bool{"include_usage": mode == "sse-usage"}
+				}
+				raw, err := json.Marshal(body)
+				require.NoError(t, err)
+				rr := httptest.NewRecorder()
+				h.chatCompletions(rr, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(raw)))
+				require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+				events := []string{rr.Body.String()}
+				if mode != "json" {
+					require.True(t, strings.HasSuffix(rr.Body.String(), "data: [DONE]\n\n"))
+					events = streamDataEvents(rr.Body.String())
+					require.GreaterOrEqual(t, len(events), 3)
+				}
+				usageEvents := 0
+				for i, event := range events {
+					var frame map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal([]byte(event), &frame))
+					assert.NotContains(t, frame, "service_tier")
+					if tier != "" {
+						assert.JSONEq(t, `"ptu_default"`, string(frame["x_service_tier"]))
+					} else {
+						assert.NotContains(t, frame, "x_service_tier")
+					}
+					if usage, ok := frame["usage"]; ok {
+						usageEvents++
+						assert.Equal(t, len(events)-1, i)
+						if tier != "" {
+							assert.JSONEq(t, `{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"prompt_tokens_details":{"provisioned_tokens":80},"completion_tokens_details":{"provisioned_tokens":10}}`, string(usage))
+						} else {
+							assert.NotContains(t, string(usage), "provisioned_tokens")
+						}
+					}
+				}
+				if mode == "sse-no-usage" {
+					assert.Zero(t, usageEvents)
+				} else {
+					assert.Equal(t, 1, usageEvents)
+				}
+			})
+		}
+	}
 }
