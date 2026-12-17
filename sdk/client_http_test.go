@@ -71,7 +71,7 @@ func TestHTTPSessionForRequestWaitsForRecovery(t *testing.T) {
 	result := make(chan *httpSession, 1)
 	errs := make(chan error, 1)
 	go func() {
-		session, err := transport.sessionForRequest(context.Background(), nil, false)
+		session, err := transport.sessionForRequest(context.Background(), nil, false, nil)
 		result <- session
 		errs <- err
 	}()
@@ -124,7 +124,7 @@ func TestHTTPKeyNegotiationHasIndependentTimeout(t *testing.T) {
 	transport.negotiationTimeout = 20 * time.Millisecond
 
 	started := time.Now()
-	_, err = transport.sessionForRequest(context.Background(), nil, false)
+	_, err = transport.sessionForRequest(context.Background(), nil, false, nil)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Less(t, time.Since(started), time.Second)
@@ -172,7 +172,7 @@ func TestHTTPKeyNegotiationWaiterRetriesAfterLeaderTimeout(t *testing.T) {
 
 	firstErr := make(chan error, 1)
 	go func() {
-		_, prepareErr := transport.sessionForRequest(context.Background(), nil, false)
+		_, prepareErr := transport.sessionForRequest(context.Background(), nil, false, nil)
 		firstErr <- prepareErr
 	}()
 	select {
@@ -184,7 +184,7 @@ func TestHTTPKeyNegotiationWaiterRetriesAfterLeaderTimeout(t *testing.T) {
 	secondResult := make(chan *httpSession, 1)
 	secondErr := make(chan error, 1)
 	go func() {
-		session, prepareErr := transport.sessionForRequest(context.Background(), nil, false)
+		session, prepareErr := transport.sessionForRequest(context.Background(), nil, false, nil)
 		secondResult <- session
 		secondErr <- prepareErr
 	}()
@@ -277,7 +277,7 @@ func TestPostDashScopeHTTPSendsGatewayEnvelope(t *testing.T) {
 	}))
 	defer server.Close()
 
-	resp, err := postDashScopeHTTP(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", nil, &dashScopeGatewayHTTPRequest{
+	resp, _, err := postDashScopeHTTP(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", nil, &dashScopeGatewayHTTPRequest{
 		Task:  "text-generation",
 		Model: "test-model",
 		Input: map[string]interface{}{
@@ -315,7 +315,7 @@ func TestPostDashScopeHTTPAppliesExtraHeaders(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, err := postDashScopeHTTP(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", http.Header{
+	_, _, err := postDashScopeHTTP(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", http.Header{
 		"Authorization": {"Bearer gateway-token"},
 		"X-Custom-Auth": {"credential"},
 	}, &dashScopeGatewayHTTPRequest{})
@@ -338,7 +338,7 @@ func TestPostDashScopeHTTPStreamSendsSDKUserAgent(t *testing.T) {
 	}))
 	defer server.Close()
 
-	resp, err := postDashScopeHTTPStream(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", nil, &dashScopeGatewayHTTPRequest{
+	resp, _, err := postDashScopeHTTPStream(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", nil, &dashScopeGatewayHTTPRequest{
 		Model:      "test-model",
 		Input:      map[string]interface{}{"action": "inference"},
 		Parameters: map[string]interface{}{"stream": true},
@@ -360,7 +360,7 @@ func TestPostDashScopeHTTPStreamAppliesExtraHeaders(t *testing.T) {
 	}))
 	defer server.Close()
 
-	resp, err := postDashScopeHTTPStream(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", http.Header{
+	resp, _, err := postDashScopeHTTPStream(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", http.Header{
 		"Authorization": {"Bearer gateway-token"},
 		"X-Custom-Auth": {"credential"},
 	}, &dashScopeGatewayHTTPRequest{})
@@ -381,7 +381,7 @@ func TestPostDashScopeHTTPStreamAcceptsSSEErrorStatus(t *testing.T) {
 	}))
 	defer server.Close()
 
-	resp, err := postDashScopeHTTPStream(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", nil, &dashScopeGatewayHTTPRequest{})
+	resp, _, err := postDashScopeHTTPStream(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", nil, &dashScopeGatewayHTTPRequest{})
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
@@ -396,7 +396,7 @@ func TestPostDashScopeHTTPStreamRejectsNonSSEErrorStatus(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, err := postDashScopeHTTPStream(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", nil, &dashScopeGatewayHTTPRequest{})
+	_, _, err := postDashScopeHTTPStream(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", nil, &dashScopeGatewayHTTPRequest{})
 	require.Error(t, err)
 	assert.Equal(t, "req-json-error", RequestIDFromError(err))
 }
@@ -410,7 +410,7 @@ func TestPostDashScopeHTTPSuccessFallsBackToHeaderRequestID(t *testing.T) {
 	}))
 	defer server.Close()
 
-	resp, err := postDashScopeHTTP(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", nil, &dashScopeGatewayHTTPRequest{
+	resp, _, err := postDashScopeHTTP(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", nil, &dashScopeGatewayHTTPRequest{
 		Model:      "test-model",
 		Input:      map[string]interface{}{"action": "inference"},
 		Parameters: map[string]interface{}{},
@@ -427,7 +427,7 @@ func TestPostDashScopeHTTPDecodeErrorKeepsHeaderRequestID(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, err := postDashScopeHTTP(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", nil, &dashScopeGatewayHTTPRequest{})
+	_, _, err := postDashScopeHTTP(context.Background(), server.Client(), server.URL, "test-api-key", "sess-001", nil, &dashScopeGatewayHTTPRequest{})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to decode HTTP response")
@@ -450,7 +450,7 @@ func TestHTTPKeyNegotiationLocalFailureKeepsGatewayRequestID(t *testing.T) {
 	transport := newHTTPTransport(client, &http.Client{Timeout: time.Hour})
 	transport.http = server.Client()
 
-	_, _, _, err := transport.performKeyNegotiation(context.Background(), "sess-001")
+	_, _, _, err := transport.performKeyNegotiation(context.Background(), "sess-001", nil)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unsupported protocol_version")
@@ -480,7 +480,7 @@ func TestHTTPInferenceLocalFailureKeepsGatewayRequestID(t *testing.T) {
 		sessionID:    "sess-001",
 	}
 
-	_, err := transport.performInference(context.Background(), session, &ChatCompletionRequest{
+	_, _, err := transport.performInference(context.Background(), session, &ChatCompletionRequest{
 		Messages: []Message{{Role: "user", Content: "hello"}},
 	})
 
@@ -657,7 +657,7 @@ func TestReadStreamResponsePreservesHTTPErrorStatus(t *testing.T) {
 					_, _ = io.WriteString(w, body)
 				}))
 				defer server.Close()
-				resp, err := postDashScopeHTTPStream(context.Background(), server.Client(), server.URL, "key", "session", nil, &dashScopeGatewayHTTPRequest{})
+				resp, _, err := postDashScopeHTTPStream(context.Background(), server.Client(), server.URL, "key", "session", nil, &dashScopeGatewayHTTPRequest{})
 				require.NoError(t, err)
 				completion := &ChatCompletion{}
 				delivered := false

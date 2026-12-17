@@ -51,6 +51,7 @@ type fakeBackend struct {
 	usageRaw         json.RawMessage
 	lastParameters   map[string]interface{}
 	lastInput        map[string]interface{}
+	inspectRequest   func(action string, headers http.Header, body []byte)
 
 	// Optional reasoning and tool calls are encrypted like replyContent.
 	replyReasoning string
@@ -88,6 +89,9 @@ func (b *fakeBackend) handle(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	require.NoError(b.t, json.Unmarshal(body, &req))
 	action, _ := req.Input["action"].(string)
+	if b.inspectRequest != nil {
+		b.inspectRequest(action, r.Header, body)
+	}
 	if action == "inference" {
 		b.lastParameters = req.Parameters
 		b.lastInput = req.Input

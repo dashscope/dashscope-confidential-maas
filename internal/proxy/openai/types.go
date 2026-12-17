@@ -57,6 +57,11 @@ type openAIChatRequest struct {
 	// older clients). Converted to tools/tool_choice in applyChatParameters.
 	Functions    json.RawMessage `json:"functions,omitempty"`
 	FunctionCall json.RawMessage `json:"function_call,omitempty"`
+	// PromptCacheKey is OpenAI's cache-routing hint. Coding agents (e.g.
+	// codex) set it to a stable conversation identifier; the proxy uses it
+	// for session affinity when no session header is present. It is never
+	// forwarded to the backend.
+	PromptCacheKey string `json:"prompt_cache_key,omitempty"`
 }
 
 // OpenAI Completions API request (--backend vllm / openai)

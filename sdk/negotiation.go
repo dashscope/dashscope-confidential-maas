@@ -33,7 +33,7 @@ import (
 	"github.com/patrickmn/go-cache"
 )
 
-func buildKeyNegotiationRequest(route modelRoute, model string) (*DashScopeMessage, *ecdsa.PrivateKey, []byte, error) {
+func buildKeyNegotiationRequest(route modelRoute, model string, padToBytes *int) (*DashScopeMessage, *ecdsa.PrivateKey, []byte, error) {
 	clientPrivKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to generate client ECDH key pair: %w", err)
@@ -62,11 +62,26 @@ func buildKeyNegotiationRequest(route modelRoute, model string) (*DashScopeMessa
 			},
 		},
 	}
+	if padToBytes != nil && *padToBytes > 0 {
+		// Measure the HTTP body with an empty field to include its JSON overhead.
+		input := keyNegReq.Payload.Input
+		input["padding"] = ""
+		body, err := json.Marshal(dashScopeGatewayRequestFromMessage(keyNegReq))
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to marshal key negotiation: %w", err)
+		}
+		if n := *padToBytes - len(body); n > 0 {
+			input["padding"] = strings.Repeat("B", n)
+			*padToBytes = 0 // Later negotiations for this recovery use the normal request size.
+		} else {
+			delete(input, "padding")
+		}
+	}
 	return keyNegReq, clientPrivKey, clientPubKey, nil
 }
 
 func (c *Client) buildKeyNegotiationRequest() (*DashScopeMessage, *ecdsa.PrivateKey, []byte, error) {
-	return buildKeyNegotiationRequest(c.route, c.model)
+	return buildKeyNegotiationRequest(c.route, c.model, nil)
 }
 
 // keyNegotiationVerifier bundles the verification dependencies shared by the

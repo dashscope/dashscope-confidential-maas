@@ -514,13 +514,13 @@ func (st *modelState) sessionForRequest(ctx context.Context, m *SessionManager, 
 		return s, nil
 	}
 	st.mu.Unlock()
-	return st.negotiateFor(ctx, m, apiKey, base, sessionID, true, nil)
+	return st.negotiateFor(ctx, m, apiKey, base, sessionID, true, nil, nil)
 }
 
 // negotiateFor serializes negotiations for one logical session. A waiter
 // rechecks the cache after the current negotiation completes, so a late initial
 // request cannot overwrite an in-progress recovery with an older lane.
-func (st *modelState) negotiateFor(ctx context.Context, m *SessionManager, apiKey, base, target string, anySession bool, failed *Session) (*Session, error) {
+func (st *modelState) negotiateFor(ctx context.Context, m *SessionManager, apiKey, base, target string, anySession bool, failed *Session, padToBytes *int) (*Session, error) {
 	for {
 		st.mu.Lock()
 		if e := st.lookupLocked(base); e != nil && e.session != failed {
@@ -562,7 +562,7 @@ func (st *modelState) negotiateFor(ctx context.Context, m *SessionManager, apiKe
 		st.inflight[base] = call
 		st.mu.Unlock()
 
-		session, err := m.negotiate(ctx, st, apiKey, target)
+		session, err := m.negotiate(ctx, st, apiKey, target, padToBytes)
 
 		st.mu.Lock()
 		delete(st.inflight, base)
@@ -579,8 +579,19 @@ func (st *modelState) negotiateFor(ctx context.Context, m *SessionManager, apiKe
 // refreshSession recovers the failed session by negotiating target. Cache
 // validation, invalidation, and registering the next negotiation happen under
 // one lock in negotiateFor, leaving no cache gap for a late initial request.
-func (st *modelState) refreshSession(ctx context.Context, m *SessionManager, apiKey, base, target string, failed *Session) (*Session, error) {
-	return st.negotiateFor(ctx, m, apiKey, base, target, false, failed)
+func (st *modelState) refreshSession(ctx context.Context, m *SessionManager, apiKey, base, target string, failed *Session, cause error, overflowedRequestBytes int, alreadyPadded *bool) (*Session, error) {
+	var padToBytes *int
+	if overflowedRequestBytes > 0 && !*alreadyPadded {
+		apiErr := apiErrorFrom(cause)
+		if apiErr != nil && apiErr.StatusCode == http.StatusUnprocessableEntity && apiErr.Code == sessionKeyUnavailableCode {
+			padToBytes = &overflowedRequestBytes
+		}
+	}
+	session, err := st.negotiateFor(ctx, m, apiKey, base, target, false, failed, padToBytes)
+	if padToBytes != nil && *padToBytes == 0 {
+		*alreadyPadded = true
+	}
+	return session, err
 }
 
 func (st *modelState) lookupLocked(base string) *sessionEntry {
@@ -646,23 +657,23 @@ func (st *modelState) invalidateIfStillLocked(base string, session *Session) {
 // retries session-level failures itself: the inference loops own the
 // recovery budget and decide whether to rekey in place or switch lanes
 // to a new session ID, so retries are not multiplied across layers.
-func (m *SessionManager) negotiate(ctx context.Context, st *modelState, apiKey, sessionID string) (*Session, error) {
+func (m *SessionManager) negotiate(ctx context.Context, st *modelState, apiKey, sessionID string, padToBytes *int) (*Session, error) {
 	debugf("manager key negotiation started model=%q session_id_hash=%q", st.model, shortSessionID(sessionID))
-	session, err := m.negotiateOnce(ctx, st, apiKey, sessionID)
+	session, err := m.negotiateOnce(ctx, st, apiKey, sessionID, padToBytes)
 	if err != nil {
 		debugf("manager key negotiation failed model=%q session_id_hash=%q error=%v", st.model, shortSessionID(sessionID), err)
 	}
 	return session, err
 }
 
-func (m *SessionManager) negotiateOnce(ctx context.Context, st *modelState, apiKey, sessionID string) (*Session, error) {
-	keyNegReq, clientPrivKey, clientPubKey, err := buildKeyNegotiationRequest(st.route, st.model)
+func (m *SessionManager) negotiateOnce(ctx context.Context, st *modelState, apiKey, sessionID string, padToBytes *int) (*Session, error) {
+	keyNegReq, clientPrivKey, clientPubKey, err := buildKeyNegotiationRequest(st.route, st.model, padToBytes)
 	if err != nil {
 		return nil, err
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, m.negotiationTimeout)
 	defer cancel()
-	resp, err := postDashScopeHTTP(requestCtx, m.httpClient, st.endpoint, apiKey, sessionID, m.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(keyNegReq))
+	resp, _, err := postDashScopeHTTP(requestCtx, m.httpClient, st.endpoint, apiKey, sessionID, m.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(keyNegReq))
 	if err != nil {
 		return nil, err
 	}

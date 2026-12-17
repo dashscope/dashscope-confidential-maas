@@ -70,6 +70,7 @@ var forwardedChatFields = map[string]struct{}{
 	"thinking_budget":       {},
 	"chat_template_kwargs":  {},
 	"reasoning_effort":      {},
+	"prompt_cache_key":      {},
 }
 
 func validateChatRequestFields(body []byte) ([]byte, error) {

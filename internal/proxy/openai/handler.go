@@ -242,7 +242,7 @@ func (h *handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	log.Printf("[INFO] request started local_request_id=%q endpoint=/v1/chat/completions stream=%t backend_model=%q served_model_name=%q", requestID, req.Stream, backendModel, responseModel)
 
 	ctx := r.Context()
-	completion, err := h.manager.Chat(ctx, backendModel, r.Header, sdkReq)
+	completion, err := h.manager.Chat(ctx, backendModel, affinityHeaders(r.Header, promptCacheKeyHint(req.PromptCacheKey)), sdkReq)
 	if err != nil {
 		if completion != nil {
 			sdk.SetPTUOverflowHeader(w.Header(), completion.PTUOverflow)

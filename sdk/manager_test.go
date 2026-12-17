@@ -16,12 +16,15 @@ package sdk
 
 import (
 	"context"
-	"fmt"
 	"github.com/dashscope/dashscope-confidential-maas/internal/json"
+	"io"
+
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -647,6 +650,260 @@ func TestManagerRecoversUnderSameSessionID(t *testing.T) {
 	assert.Equal(t, state.sessionIDs[0], state.sessionIDs[1], "recovery must reuse the same session ID")
 }
 
+// Exercise wire lengths and session IDs through both public HTTP chat entry points.
+func TestOverflowRecoveryPadsOneNegotiation(t *testing.T) {
+	for _, entry := range []string{"manager", "client"} {
+		for _, mode := range []string{"nonstream", "stream-http-error", "stream-event-error", "nonstream-no-overflow", "nonstream-other-422"} {
+			t.Run(entry+"/"+mode, func(t *testing.T) {
+				stream := strings.HasPrefix(mode, "stream-")
+				state := newHTTPRecoveryTestServer(t)
+				type observation struct {
+					padding   any
+					action    string
+					size      int64
+					sessionID string
+				}
+				observed := make(chan observation, 8)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, err := io.ReadAll(r.Body)
+					require.NoError(t, err)
+					require.Equal(t, int64(len(body)), r.ContentLength)
+					var req dashScopeGatewayHTTPRequest
+					require.NoError(t, json.Unmarshal(body, &req))
+					action := req.Input["action"].(string)
+					observed <- observation{req.Input["padding"], action, r.ContentLength, r.Header.Get(dashScopeSessionIDHeader)}
+					if action == "key_negotiation" {
+						require.NotContains(t, req.Input, "messages")
+						require.NotContains(t, req.Input, "session_key_id")
+						state.handleKeyNegotiation(w, r, req)
+						return
+					}
+					key := state.recordInferenceRequest(r, req)
+					state.mu.Lock()
+					attempt := state.inferences
+					state.mu.Unlock()
+					if attempt <= 2 {
+						if mode != "nonstream-no-overflow" {
+							w.Header().Set(dashScopeInnerPTUOverflowHeader, "true")
+						}
+						if mode == "nonstream-other-422" {
+							w.WriteHeader(http.StatusUnprocessableEntity)
+							fmt.Fprint(w, `{"code":"UnprocessableEntity","message":"unprocessable"}`)
+							return
+						}
+						if mode == "stream-event-error" {
+							w.Header().Set("Content-Type", "text/event-stream")
+							fmt.Fprint(w, "event:error\n:HTTP_STATUS/422\ndata:{\"code\":\"SessionKeyUnavailable\",\"message\":\"Session key unavailable\"}\n\n")
+						} else {
+							writeSessionUnavailable(w)
+						}
+						return
+					}
+					if !stream {
+						state.writeNonStreamInference(w, key, "answer")
+					} else {
+						state.writeStreamInference(w, key, "answer")
+					}
+				}))
+				defer server.Close()
+				req := &ChatCompletionRequest{Messages: []Message{{Role: "user", Content: strings.Repeat("hello", 1024)}}, Stream: stream}
+				var result *ChatCompletion
+				var err error
+				if entry == "manager" {
+					m := newSessionManagerForTest(t, server.URL, state, nil)
+					defer m.Close()
+					result, err = m.Chat(context.Background(), "test-model", nil, req)
+				} else {
+					c, initErr := NewClient(&Options{Endpoint: server.URL + "/api/v1/services", APIKey: "test-key", Model: "test-model", DisableTransparencyReport: true})
+					require.NoError(t, initErr)
+					defer c.Close()
+					c.addPubKeyCache(state.serverPubKeyPEM, &AttestationResult{VerifiedAt: time.Now()})
+					result, err = c.Chat(context.Background(), req)
+				}
+				require.NoError(t, err)
+				if req.Stream {
+					for range result.Chunks {
+					}
+					require.NoError(t, result.Error)
+				}
+				require.Len(t, observed, 6)
+				firstKey, firstInference := <-observed, <-observed
+				secondKey, secondInference := <-observed, <-observed
+				lastKey, lastInference := <-observed, <-observed
+				for _, pair := range [][2]observation{{firstKey, firstInference}, {secondKey, secondInference}, {lastKey, lastInference}} {
+					assert.Equal(t, "key_negotiation", pair[0].action)
+					assert.Equal(t, "inference", pair[1].action)
+					assert.Equal(t, pair[0].sessionID, pair[1].sessionID)
+				}
+				assert.Nil(t, firstKey.padding)
+				assert.Nil(t, lastKey.padding)
+				for _, inference := range []observation{firstInference, secondInference, lastInference} {
+					assert.Nil(t, inference.padding)
+				}
+				if mode == "nonstream-no-overflow" || mode == "nonstream-other-422" {
+					assert.Nil(t, secondKey.padding)
+					assert.Equal(t, firstKey.size, secondKey.size)
+				} else {
+					paddingSize := int(secondKey.size-firstKey.size) - len(`,"padding":""`)
+					require.Positive(t, paddingSize)
+					assert.Equal(t, strings.Repeat("B", paddingSize), secondKey.padding)
+					assert.Less(t, firstKey.size, firstInference.size)
+					assert.Equal(t, firstInference.size, secondKey.size)
+				}
+				assert.Equal(t, firstKey.size, lastKey.size)
+				assert.Equal(t, firstKey.sessionID, secondKey.sessionID)
+				assert.NotEqual(t, secondKey.sessionID, lastKey.sessionID)
+			})
+		}
+	}
+}
+
+// A delayed 422 can reuse another chat's replacement key and still need its own padded negotiation.
+func TestOverflowRecoveryAfterConcurrentKeyReplacement(t *testing.T) {
+	for _, entry := range []string{"client", "manager"} {
+		t.Run(entry, func(t *testing.T) {
+			state := newHTTPRecoveryTestServer(t)
+			firstStarted := make(chan struct{})
+			releaseFirst := make(chan struct{})
+			var mu sync.Mutex
+			var negotiations, inferenceSizes []int64
+			var inferenceKeys []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req dashScopeGatewayHTTPRequest
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+				if req.Input["action"] == "key_negotiation" {
+					var paddedSize int64
+					if _, padded := req.Input["padding"]; padded {
+						paddedSize = r.ContentLength
+					}
+					mu.Lock()
+					negotiations = append(negotiations, paddedSize)
+					mu.Unlock()
+					state.handleKeyNegotiation(w, r, req)
+					return
+				}
+				key := state.recordInferenceRequest(r, req)
+				assert.NotContains(t, req.Input, "padding")
+				mu.Lock()
+				inferenceSizes = append(inferenceSizes, r.ContentLength)
+				inferenceKeys = append(inferenceKeys, req.Input["session_key_id"].(string))
+				attempt := len(inferenceSizes)
+				mu.Unlock()
+
+				switch attempt {
+				case 1: // Hold the larger request until the smaller chat has replaced the shared key.
+					close(firstStarted)
+					select {
+					case <-releaseFirst:
+					case <-r.Context().Done():
+						return
+					}
+				case 2, 4: // Smaller chat's first inference, then larger chat's retry with the cached key.
+				default:
+					state.writeNonStreamInference(w, key, "answer")
+					return
+				}
+				w.Header().Set(dashScopeInnerPTUOverflowHeader, "true")
+				writeSessionUnavailable(w)
+			}))
+			defer server.Close()
+
+			var chat func(context.Context, *ChatCompletionRequest) (*ChatCompletion, error)
+			if entry == "manager" {
+				m := newSessionManagerForTest(t, server.URL, state, nil)
+				defer m.Close()
+				headers := http.Header{}
+				headers.Set("X-DashScope-CMaaS-Proxy-Affinity", "shared-conversation")
+				chat = func(ctx context.Context, req *ChatCompletionRequest) (*ChatCompletion, error) {
+					return m.Chat(ctx, "test-model", headers, req)
+				}
+			} else {
+				c, err := NewClient(&Options{Endpoint: server.URL + "/api/v1/services", APIKey: "test-key", Model: "test-model", DisableTransparencyReport: true})
+				require.NoError(t, err)
+				defer c.Close()
+				c.addPubKeyCache(state.serverPubKeyPEM, &AttestationResult{VerifiedAt: time.Now()})
+				chat = c.Chat
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			largeDone := make(chan error, 1)
+			go func() {
+				_, err := chat(ctx, &ChatCompletionRequest{Messages: []Message{{Role: "user", Content: strings.Repeat("L", 8192)}}})
+				largeDone <- err
+			}()
+			select {
+			case <-firstStarted:
+			case err := <-largeDone:
+				require.FailNow(t, "larger chat ended before inference", "%v", err)
+			case <-ctx.Done():
+				require.NoError(t, ctx.Err())
+			}
+			_, err := chat(ctx, &ChatCompletionRequest{Messages: []Message{{Role: "user", Content: strings.Repeat("s", 2048)}}})
+			close(releaseFirst)
+			largeErr := <-largeDone
+			require.NoError(t, err)
+			require.NoError(t, largeErr)
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, inferenceSizes, 5)
+			assert.Equal(t, inferenceKeys[2], inferenceKeys[3], "the larger chat must retry using the smaller chat's replacement key")
+			assert.Greater(t, inferenceSizes[3], inferenceSizes[1])
+			assert.Equal(t, []int64{0, inferenceSizes[1], inferenceSizes[3]}, negotiations)
+		})
+	}
+}
+
+// The gateway estimate stays fixed: the short handshake fits the reservation
+// while a large inference, and its padded recovery, land in the public pool.
+func TestOverflowRecoveryAtFixedCapacity(t *testing.T) {
+	state := newHTTPRecoveryTestServer(t)
+	var requests atomic.Int32
+	keyPool := make(map[httpRecoverySessionKey]bool)
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		var req dashScopeGatewayHTTPRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		overflow := r.ContentLength > 1024
+		sessionID := r.Header.Get(dashScopeSessionIDHeader)
+		if req.Input["action"] == "key_negotiation" {
+			rec := httptest.NewRecorder()
+			state.handleKeyNegotiation(rec, r, req)
+			var envelope dashScopeGatewayHTTPResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &envelope))
+			var output KeyNegotiationOutput
+			require.NoError(t, json.Unmarshal(envelope.Output, &output))
+			mu.Lock()
+			keyPool[httpRecoverySessionKey{sessionID, output.SessionKeyID}] = overflow
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, err := w.Write(rec.Body.Bytes())
+			require.NoError(t, err)
+			return
+		}
+		require.True(t, overflow)
+		w.Header().Set(dashScopeInnerPTUOverflowHeader, "true")
+		mu.Lock()
+		publicKey := keyPool[httpRecoverySessionKey{sessionID, req.Input["session_key_id"].(string)}]
+		mu.Unlock()
+		if !publicKey {
+			writeSessionUnavailable(w)
+			return
+		}
+		state.writeNonStreamInference(w, state.recordInferenceRequest(r, req), "answer")
+	}))
+	defer server.Close()
+	mgr := newSessionManagerForTest(t, server.URL, state, nil)
+	defer mgr.Close()
+	result, err := mgr.Chat(context.Background(), "test-model", nil, &ChatCompletionRequest{
+		Messages: []Message{{Role: "user", Content: strings.Repeat("hello", 1024)}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "answer", result.Content)
+	assert.EqualValues(t, 4, requests.Load())
+}
+
 // TestManagerRecoversFrom422UnprocessableEntity covers the real-gateway case
 // where the session key has gone stale (e.g. server-side rotation) and the
 // gateway rejects the encrypted payload with 422 UnprocessableEntity instead
@@ -1214,7 +1471,7 @@ func TestManagerRandomEscapeNegotiationFailureIsIsolated(t *testing.T) {
 	}
 	resultCh := make(chan result, 1)
 	go func() {
-		session, err := st.refreshSession(waiterCtx, mgr, mgr.apiKey, base, "cmaas-random-b", &Session{ID: "cmaas-failed"})
+		session, err := st.refreshSession(waiterCtx, mgr, mgr.apiKey, base, "cmaas-random-b", &Session{ID: "cmaas-failed"}, nil, 0, nil)
 		resultCh <- result{session: session, err: err}
 	}()
 

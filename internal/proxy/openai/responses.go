@@ -81,7 +81,7 @@ func (h *handler) responses(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	completion, err := h.manager.Chat(ctx, backendModel, r.Header, sdkReq)
+	completion, err := h.manager.Chat(ctx, backendModel, affinityHeaders(r.Header, promptCacheKeyHint(respReq.PromptCacheKey)), sdkReq)
 	if err != nil {
 		if completion != nil {
 			sdk.SetPTUOverflowHeader(w.Header(), completion.PTUOverflow)

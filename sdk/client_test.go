@@ -268,7 +268,7 @@ func TestEstablishHTTPSessionGeneratesSessionID(t *testing.T) {
 	transport, ok := client.transport.(*httpTransport)
 	require.True(t, ok)
 
-	session, err := transport.sessionForRequest(context.Background(), nil, false)
+	session, err := transport.sessionForRequest(context.Background(), nil, false, nil)
 	require.NoError(t, err)
 	defer session.Close()
 	defer client.Close()

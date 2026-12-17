@@ -113,7 +113,7 @@ func newHTTPTransport(client *Client, httpClient *http.Client) *httpTransport {
 }
 
 func (t *httpTransport) Chat(ctx context.Context, req *ChatCompletionRequest) (*ChatCompletion, error) {
-	session, err := t.sessionForRequest(ctx, nil, false)
+	session, err := t.sessionForRequest(ctx, nil, false, nil)
 	if err != nil {
 		debugf("http session acquisition failed stream=%t request_id=%q error=%v", req.Stream, RequestIDFromError(err), err)
 		return httpCompletionForError(nil, err), err
@@ -131,17 +131,18 @@ func (t *httpTransport) Chat(ctx context.Context, req *ChatCompletionRequest) (*
 	}()
 
 	debugf("http inference request started session_id_hash=%q session_key_id_hash=%q attempt=0", shortSessionID(session.sessionID), shortSessionID(session.sessionKeyID))
-	completion, err := t.performInference(ctx, session, req)
+	completion, overflowedRequestBytes, err := t.performInference(ctx, session, req)
+	var alreadyPadded bool
 	for attempt := 0; attempt < httpSessionRecoveryRetries && isRecoverableHTTPSessionError(err); attempt++ {
 		debugf("http inference retry scheduled session_id_hash=%q session_key_id_hash=%q request_id=%q attempt=%d reason=%q", shortSessionID(session.sessionID), shortSessionID(session.sessionKeyID), RequestIDFromError(err), attempt+1, sessionKeyUnavailableCode)
-		recovered, recoverErr := t.recoverSession(ctx, session, attempt > 0)
+		recovered, recoverErr := t.recoverSession(ctx, session, attempt > 0, err, overflowedRequestBytes, &alreadyPadded)
 		if recoverErr != nil {
 			return httpCompletionForError(session, recoverErr), recoverErr
 		}
 		session.Close()
 		session = recovered
 		debugf("http inference request started session_id_hash=%q session_key_id_hash=%q attempt=%d", shortSessionID(session.sessionID), shortSessionID(session.sessionKeyID), attempt+1)
-		completion, err = t.performInference(ctx, session, req)
+		completion, overflowedRequestBytes, err = t.performInference(ctx, session, req)
 	}
 	if err != nil {
 		debugf("http inference failed session_id_hash=%q session_key_id_hash=%q request_id=%q error=%v", shortSessionID(session.sessionID), shortSessionID(session.sessionKeyID), RequestIDFromError(err), err)
@@ -177,7 +178,7 @@ func (t *httpTransport) Close() error {
 	return nil
 }
 
-func (t *httpTransport) establishSession(ctx context.Context, preferredSessionID string) (*httpSession, error) {
+func (t *httpTransport) establishSession(ctx context.Context, preferredSessionID string, padToBytes *int) (*httpSession, error) {
 	var lastErr error
 	for attempt := 0; attempt <= httpSessionRecoveryRetries; attempt++ {
 		sessionID := preferredSessionID
@@ -185,7 +186,7 @@ func (t *httpTransport) establishSession(ctx context.Context, preferredSessionID
 			sessionID = uuid.NewString()
 		}
 		debugf("http key negotiation started session_id_hash=%q attempt=%d", shortSessionID(sessionID), attempt)
-		sessionKey, result, sessionKeyID, err := t.performKeyNegotiation(ctx, sessionID)
+		sessionKey, result, sessionKeyID, err := t.performKeyNegotiation(ctx, sessionID, padToBytes)
 		if err == nil {
 			return &httpSession{
 				sessionKey:   sessionKey,
@@ -203,14 +204,14 @@ func (t *httpTransport) establishSession(ctx context.Context, preferredSessionID
 	return nil, lastErr
 }
 
-func (t *httpTransport) performKeyNegotiation(ctx context.Context, sessionID string) ([]byte, *AttestationResult, string, error) {
-	keyNegReq, clientPrivKey, clientPubKey, err := t.client.buildKeyNegotiationRequest()
+func (t *httpTransport) performKeyNegotiation(ctx context.Context, sessionID string, padToBytes *int) ([]byte, *AttestationResult, string, error) {
+	keyNegReq, clientPrivKey, clientPubKey, err := buildKeyNegotiationRequest(t.client.route, t.client.model, padToBytes)
 	if err != nil {
 		return nil, nil, "", err
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, t.negotiationTimeout)
 	defer cancel()
-	resp, err := postDashScopeHTTP(requestCtx, t.http, t.client.endpoint, t.client.apiKey, sessionID, t.client.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(keyNegReq))
+	resp, _, err := postDashScopeHTTP(requestCtx, t.http, t.client.endpoint, t.client.apiKey, sessionID, t.client.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(keyNegReq))
 	if err != nil {
 		return nil, nil, "", err
 	}
@@ -226,9 +227,19 @@ func (t *httpTransport) performKeyNegotiation(ctx context.Context, sessionID str
 	return sessionKey, result, output.SessionKeyID, nil
 }
 
-func (t *httpTransport) recoverSession(ctx context.Context, failed *httpSession, rotateSessionID bool) (*httpSession, error) {
+func (t *httpTransport) recoverSession(ctx context.Context, failed *httpSession, rotateSessionID bool, cause error, overflowedRequestBytes int, alreadyPadded *bool) (*httpSession, error) {
+	var padToBytes *int
+	if overflowedRequestBytes > 0 && !*alreadyPadded {
+		apiErr := apiErrorFrom(cause)
+		if apiErr != nil && apiErr.StatusCode == http.StatusUnprocessableEntity && apiErr.Code == sessionKeyUnavailableCode {
+			padToBytes = &overflowedRequestBytes
+		}
+	}
 	debugf("http session recovery started failed_session_id_hash=%q failed_session_key_id_hash=%q rotate_session_id=%t", shortSessionID(failed.sessionID), shortSessionID(failed.sessionKeyID), rotateSessionID)
-	session, err := t.sessionForRequest(ctx, failed, rotateSessionID)
+	session, err := t.sessionForRequest(ctx, failed, rotateSessionID, padToBytes)
+	if padToBytes != nil && *padToBytes == 0 {
+		*alreadyPadded = true
+	}
 	if err != nil {
 		debugf("http session recovery failed failed_session_id_hash=%q failed_session_key_id_hash=%q rotate_session_id=%t request_id=%q error=%v", shortSessionID(failed.sessionID), shortSessionID(failed.sessionKeyID), rotateSessionID, RequestIDFromError(err), err)
 		return nil, fmt.Errorf("HTTP session recovery failed: %w", err)
@@ -237,7 +248,7 @@ func (t *httpTransport) recoverSession(ctx context.Context, failed *httpSession,
 	return session, nil
 }
 
-func (t *httpTransport) sessionForRequest(ctx context.Context, failed *httpSession, rotateSessionID bool) (*httpSession, error) {
+func (t *httpTransport) sessionForRequest(ctx context.Context, failed *httpSession, rotateSessionID bool, padToBytes *int) (*httpSession, error) {
 	for {
 		t.mu.Lock()
 		if t.negotiation != nil {
@@ -275,7 +286,7 @@ func (t *httpTransport) sessionForRequest(ctx context.Context, failed *httpSessi
 		}
 		t.mu.Unlock()
 
-		newSession, err := t.establishSession(ctx, preferredSessionID)
+		newSession, err := t.establishSession(ctx, preferredSessionID, padToBytes)
 
 		t.mu.Lock()
 		oldSession := t.current
@@ -385,13 +396,14 @@ func cloneJSONMap(value map[string]interface{}) (map[string]interface{}, error) 
 	return clone, nil
 }
 
-func (t *httpTransport) performInference(ctx context.Context, session *httpSession, req *ChatCompletionRequest) (*ChatCompletion, error) {
+func (t *httpTransport) performInference(ctx context.Context, session *httpSession, req *ChatCompletionRequest) (*ChatCompletion, int, error) {
 	inferReq, err := buildInferenceRequest(ctx, t.client.multimodalEncryption, session.sessionKey, session.sessionKeyID, t.client.model, t.client.route, req)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	httpResp, err := postDashScopeHTTP(ctx, t.http, t.client.endpoint, t.client.apiKey, session.sessionID, t.client.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(inferReq))
-	return decodeHTTPInference(httpResp, err, session.sessionKey, session.attestation)
+	httpResp, overflowedRequestBytes, err := postDashScopeHTTP(ctx, t.http, t.client.endpoint, t.client.apiKey, session.sessionID, t.client.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(inferReq))
+	completion, err := decodeHTTPInference(httpResp, err, session.sessionKey, session.attestation)
+	return completion, overflowedRequestBytes, err
 }
 
 // decodeHTTPInference retains the inference response metadata even when its body cannot be used.
@@ -442,6 +454,8 @@ func (t *httpTransport) performInferenceStream(ctx context.Context, session *htt
 
 	currentSession := session
 	defer func() { currentSession.Close() }()
+	var overflowedRequestBytes int
+	var alreadyPadded bool
 	var httpResp *http.Response
 	attemptsUsed := 0
 	for ; attemptsUsed <= httpSessionRecoveryRetries; attemptsUsed++ {
@@ -451,7 +465,7 @@ func (t *httpTransport) performInferenceStream(ctx context.Context, session *htt
 			return nil, err
 		}
 		debugf("http inference stream request started session_id_hash=%q session_key_id_hash=%q attempt=%d", shortSessionID(currentSession.sessionID), shortSessionID(currentSession.sessionKeyID), attemptsUsed)
-		httpResp, err = postDashScopeHTTPStream(streamCtx, t.http, t.client.endpoint, t.client.apiKey, currentSession.sessionID, t.client.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(inferReq))
+		httpResp, overflowedRequestBytes, err = postDashScopeHTTPStream(streamCtx, t.http, t.client.endpoint, t.client.apiKey, currentSession.sessionID, t.client.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(inferReq))
 		if err != nil {
 			err = decryptHTTPGatewayError(err, currentSession.sessionKey)
 		}
@@ -463,7 +477,7 @@ func (t *httpTransport) performInferenceStream(ctx context.Context, session *htt
 		if attemptsUsed == httpSessionRecoveryRetries || !isRecoverableHTTPSessionError(err) {
 			return nil, err
 		}
-		recovered, recoverErr := t.recoverSession(streamCtx, currentSession, attemptsUsed > 0)
+		recovered, recoverErr := t.recoverSession(streamCtx, currentSession, attemptsUsed > 0, err, overflowedRequestBytes, &alreadyPadded)
 		if recoverErr != nil {
 			return nil, recoverErr
 		}
@@ -498,7 +512,7 @@ func (t *httpTransport) performInferenceStream(ctx context.Context, session *htt
 				debugf("http inference stream read failed session_id_hash=%q session_key_id_hash=%q request_id=%q attempt=%d delivered=%t recoverable=%t retry=%t error=%v", shortSessionID(currentSession.sessionID), shortSessionID(currentSession.sessionKeyID), completion.RequestID, attempt, delivered, isRecoverableHTTPSessionError(err), retry, err)
 				if retry && attempt < httpSessionRecoveryRetries {
 					completion.PTUOverflow = false
-					recoveredSession, recoverErr := t.recoverSession(streamCtx, currentSession, attempt > 0)
+					recoveredSession, recoverErr := t.recoverSession(streamCtx, currentSession, attempt > 0, err, overflowedRequestBytes, &alreadyPadded)
 					if recoverErr != nil {
 						completion.Error = recoverErr
 						return
@@ -512,7 +526,7 @@ func (t *httpTransport) performInferenceStream(ctx context.Context, session *htt
 						return
 					}
 					debugf("http inference stream retry started session_id_hash=%q session_key_id_hash=%q attempt=%d", shortSessionID(currentSession.sessionID), shortSessionID(currentSession.sessionKeyID), attempt+1)
-					httpResp, buildErr = postDashScopeHTTPStream(streamCtx, t.http, t.client.endpoint, t.client.apiKey, currentSession.sessionID, t.client.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(inferReq))
+					httpResp, overflowedRequestBytes, buildErr = postDashScopeHTTPStream(streamCtx, t.http, t.client.endpoint, t.client.apiKey, currentSession.sessionID, t.client.gatewayExtraHeaders, dashScopeGatewayRequestFromMessage(inferReq))
 					if buildErr != nil {
 						completion.Error = decryptHTTPGatewayError(buildErr, currentSession.sessionKey)
 						completion.RequestID = RequestIDFromError(completion.Error)
@@ -719,14 +733,14 @@ func dashScopeMessageFromHTTPStreamData(data []byte) (*DashScopeMessage, string,
 	return dashScopeMessageFromGatewayHTTP(&gatewayResp), gatewayResp.RequestID, nil
 }
 
-func postDashScopeHTTP(ctx context.Context, client *http.Client, endpoint, apiKey, sessionID string, extraHeaders http.Header, req *dashScopeGatewayHTTPRequest) (*dashScopeGatewayHTTPResponse, error) {
+func postDashScopeHTTP(ctx context.Context, client *http.Client, endpoint, apiKey, sessionID string, extraHeaders http.Header, req *dashScopeGatewayHTTPRequest) (*dashScopeGatewayHTTPResponse, int, error) {
 	reqBytes, err := json.Marshal(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal HTTP request: %w", err)
+		return nil, 0, fmt.Errorf("failed to marshal HTTP request: %w", err)
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBytes))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create HTTP request: %w", err)
+		return nil, 0, fmt.Errorf("failed to create HTTP request: %w", err)
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 	httpReq.Header.Set("Content-Type", "application/json")
@@ -737,34 +751,37 @@ func postDashScopeHTTP(ctx context.Context, client *http.Client, endpoint, apiKe
 
 	httpResp, err := client.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send HTTP request: %w", err)
+		return nil, 0, fmt.Errorf("failed to send HTTP request: %w", err)
 	}
 	defer httpResp.Body.Close()
-
 	resp := dashScopeGatewayHTTPResponse{PTUOverflow: httpPTUOverflow(httpResp.Header)}
+	var overflowedRequestBytes int
+	if resp.PTUOverflow {
+		overflowedRequestBytes = len(reqBytes)
+	}
 	body, err := io.ReadAll(httpResp.Body)
 	if err != nil {
-		return &resp, withRequestID(fmt.Errorf("failed to read HTTP response: %w", err), dashScopeHTTPGatewayRequestID("", httpResp.Header))
+		return &resp, overflowedRequestBytes, withRequestID(fmt.Errorf("failed to read HTTP response: %w", err), dashScopeHTTPGatewayRequestID("", httpResp.Header))
 	}
 
 	if httpResp.StatusCode != http.StatusOK {
-		return &resp, dashScopeGatewayHTTPError(httpResp.StatusCode, body, httpResp.Header)
+		return &resp, overflowedRequestBytes, dashScopeGatewayHTTPError(httpResp.StatusCode, body, httpResp.Header)
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
-		return &resp, withRequestID(fmt.Errorf("failed to decode HTTP response: %w", err), dashScopeHTTPGatewayRequestID("", httpResp.Header))
+		return &resp, overflowedRequestBytes, withRequestID(fmt.Errorf("failed to decode HTTP response: %w", err), dashScopeHTTPGatewayRequestID("", httpResp.Header))
 	}
 	resp.RequestID = dashScopeHTTPGatewayRequestID(resp.RequestID, httpResp.Header)
-	return &resp, nil
+	return &resp, overflowedRequestBytes, nil
 }
 
-func postDashScopeHTTPStream(ctx context.Context, client *http.Client, endpoint, apiKey, sessionID string, extraHeaders http.Header, req *dashScopeGatewayHTTPRequest) (*http.Response, error) {
+func postDashScopeHTTPStream(ctx context.Context, client *http.Client, endpoint, apiKey, sessionID string, extraHeaders http.Header, req *dashScopeGatewayHTTPRequest) (*http.Response, int, error) {
 	reqBytes, err := json.Marshal(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal HTTP stream request: %w", err)
+		return nil, 0, fmt.Errorf("failed to marshal HTTP stream request: %w", err)
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBytes))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create HTTP stream request: %w", err)
+		return nil, 0, fmt.Errorf("failed to create HTTP stream request: %w", err)
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 	httpReq.Header.Set("Content-Type", "application/json")
@@ -777,16 +794,20 @@ func postDashScopeHTTPStream(ctx context.Context, client *http.Client, endpoint,
 
 	httpResp, err := client.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send HTTP stream request: %w", err)
+		return nil, 0, fmt.Errorf("failed to send HTTP stream request: %w", err)
+	}
+	var overflowedRequestBytes int
+	if httpPTUOverflow(httpResp.Header) {
+		overflowedRequestBytes = len(reqBytes)
 	}
 	responseMediaType, _, _ := mime.ParseMediaType(httpResp.Header.Get("Content-Type"))
 	responseIsSSE := strings.EqualFold(responseMediaType, "text/event-stream")
 	if httpResp.StatusCode != http.StatusOK && !responseIsSSE {
 		defer httpResp.Body.Close()
 		body, _ := io.ReadAll(io.LimitReader(httpResp.Body, 4096))
-		return httpResp, dashScopeGatewayHTTPError(httpResp.StatusCode, body, httpResp.Header)
+		return httpResp, overflowedRequestBytes, dashScopeGatewayHTTPError(httpResp.StatusCode, body, httpResp.Header)
 	}
-	return httpResp, nil
+	return httpResp, overflowedRequestBytes, nil
 }
 
 func dashScopeGatewayHTTPError(statusCode int, body []byte, header http.Header) error {

@@ -26,7 +26,12 @@ type ResponsesRequest struct {
 	Logprobs           *bool               `json:"logprobs,omitempty"`
 	TopLogprobs        *int                `json:"top_logprobs,omitempty"`
 	PreviousResponseID string              `json:"previous_response_id,omitempty"`
-	Background         *bool               `json:"background,omitempty"`
+	// PromptCacheKey is OpenAI's cache-routing hint. Coding agents (e.g.
+	// codex) set it to a stable conversation identifier; the proxy uses it
+	// for session affinity when no session header is present. It is never
+	// forwarded to the backend.
+	PromptCacheKey string `json:"prompt_cache_key,omitempty"`
+	Background     *bool  `json:"background,omitempty"`
 	// Only false or an omitted store value is supported.
 	Store *bool `json:"store,omitempty"`
 	// Stored conversations are unsupported.

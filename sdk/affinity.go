@@ -46,6 +46,21 @@ var AffinityHeaders = []string{
 	"x-deepseek-harness-session-id",
 }
 
+// AffinityFromHeaders returns the first non-empty value among the recognized
+// session headers (AffinityHeaders, in priority order), or "" when the client
+// supplied none. ResolveAffinity uses it for its header pass; proxies also
+// use it to decide whether a protocol-level session hint (for example
+// OpenAI's prompt_cache_key) may be injected without overriding a native
+// header.
+func AffinityFromHeaders(h http.Header) string {
+	for _, name := range AffinityHeaders {
+		if v := h.Get(name); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 // DefaultAffinityLongRequestTokens is the estimated-token threshold for
 // content-based affinity. Without a session header, requests below this
 // threshold use randomly selected sessions.
@@ -68,15 +83,7 @@ const randomAffinityPrefix = "auto:rand:"
 const shortShardAffinityPrefix = "auto:shard:"
 
 func isRandomAffinity(affinity string, headers http.Header) bool {
-	if !strings.HasPrefix(affinity, randomAffinityPrefix) {
-		return false
-	}
-	for _, name := range AffinityHeaders {
-		if headers.Get(name) != "" {
-			return false
-		}
-	}
-	return true
+	return strings.HasPrefix(affinity, randomAffinityPrefix) && AffinityFromHeaders(headers) == ""
 }
 
 func randomShortShardAffinity(shards int) string {
@@ -103,10 +110,8 @@ func randomShortShardAffinity(shards int) string {
 // or when its content changes. Sampling parameters are excluded.
 // Non-positive thresholds use their corresponding defaults.
 func ResolveAffinity(h http.Header, messages []Message, tools []Tool, longRequestTokens, windowTokens int) string {
-	for _, name := range AffinityHeaders {
-		if v := h.Get(name); v != "" {
-			return v
-		}
+	if v := AffinityFromHeaders(h); v != "" {
+		return v
 	}
 
 	if len(messages) == 0 {
